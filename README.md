@@ -41,7 +41,7 @@ zig fetch --save git+https://github.com/user/zig-periphery.git
 Then in your `build.zig`:
 
 ```zig
-const c_periphery = b.dependency("c_periphery_zig", .{
+const c_periphery = b.dependency("zig_periphery", .{
     .target = target,
     .optimize = optimize,
 });
