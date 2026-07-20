@@ -35,7 +35,7 @@ A ground-up Zig rewrite of [c-periphery](https://github.com/vsergeev/c-periphery
 Add as a Zig build dependency:
 
 ```bash
-zig fetch --save git+https://github.com/user/zig-periphery.git
+zig fetch --save git+https://github.com/by965738071/zig-periphery.git
 ```
 
 Then in your `build.zig`:
