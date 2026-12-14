@@ -22,16 +22,17 @@ pub const SPI_READY: u8 = 0x40;
 // ioctl commands — _IOW/_IOR encoding:
 // direction(2 bits) | size(14 bits) | type(8 bits) | nr(8 bits)
 // _IOW = 1, _IOR = 2
-fn _IOW(comptime t: u8, comptime nr: u8, comptime size: u32) u32 {
-    return (1 << 30) | (@as(u32, size) << 16) | (@as(u32, t) << 8) | nr;
+// Not `comptime` on purpose: SPI_IOC_MESSAGE() needs a runtime length.
+fn _IOW(t: u8, nr: u8, size: u32) u32 {
+    return (@as(u32, 1) << 30) | (size << 16) | (@as(u32, t) << 8) | nr;
 }
 
-fn _IOR(comptime t: u8, comptime nr: u8, comptime size: u32) u32 {
-    return (2 << 30) | (@as(u32, size) << 16) | (@as(u32, t) << 8) | nr;
+fn _IOR(t: u8, nr: u8, size: u32) u32 {
+    return (@as(u32, 2) << 30) | (size << 16) | (@as(u32, t) << 8) | nr;
 }
 
-fn _IOWR(comptime t: u8, comptime nr: u8, comptime size: u32) u32 {
-    return (3 << 30) | (@as(u32, size) << 16) | (@as(u32, t) << 8) | nr;
+fn _IOWR(t: u8, nr: u8, size: u32) u32 {
+    return (@as(u32, 3) << 30) | (size << 16) | (@as(u32, t) << 8) | nr;
 }
 
 pub const SPI_IOC_WR_MODE: u32 = _IOW(SPI_IOC_MAGIC, 0, 1);
@@ -45,7 +46,7 @@ pub const SPI_IOC_RD_MAX_SPEED_HZ: u32 = _IOR(SPI_IOC_MAGIC, 4, 4);
 pub const SPI_IOC_WR_LSB_FIRST: u32 = _IOW(SPI_IOC_MAGIC, 2, 1);
 pub const SPI_IOC_RD_LSB_FIRST: u32 = _IOR(SPI_IOC_MAGIC, 2, 1);
 
-fn SPI_IOC_MESSAGE(comptime n: u32) u32 {
+fn SPI_IOC_MESSAGE(n: u32) u32 {
     return _IOWR(SPI_IOC_MAGIC, 0, @sizeOf(SpiIocTransfer) * n);
 }
 
@@ -96,7 +97,8 @@ pub const SpiMsg = struct {
 // ============================================================================
 pub const Spi = struct {
     fd: i32,
-    errmsg_buf: [96]u8 = @splat(0),// [_]u8{ 0 } ** 96,
+    // Sentinel-terminated so errmsg() can hand out a real [:0]const u8.
+    errmsg_buf: [96:0]u8 = @splat(0),
     c_errno: i32 = 0,
 
     pub fn init() Spi {
@@ -118,74 +120,64 @@ pub const Spi = struct {
         bits_per_word: u8,
         extra_flags: u32,
     ) SpiError!void {
-        if (mode & ~0x3 != 0) return SpiError.arg;
+        // Only CPOL/CPHA (plus the extra flags the caller passes) belong here.
+        if (mode & ~@as(u8, SPI_CPHA | SPI_CPOL) != 0) return SpiError.arg;
+        if (bits_per_word == 0 or bits_per_word > 32) return SpiError.arg;
 
         self.* = .{ .fd = -1 };
 
-        const fd = linux.open(path, .{ .ACCMODE = .RDWR }, 0);
-        const fd_isize: isize = @bitCast(fd);
-        if (fd_isize < 0) {
-            self.c_errno = @intCast(-fd_isize);
-            return self.setError("Opening SPI device", .{});
+        const rc = linux.open(path, .{ .ACCMODE = .RDWR }, 0);
+        if (linux.errno(rc) != .SUCCESS) {
+            self.c_errno = errnoOf(rc);
+            return self.setError("Opening SPI device", error.open);
         }
-        self.fd = @intCast(fd_isize);
+        self.fd = @intCast(rc);
 
+        // Apply the requested settings; if any of them fails the half-open
+        // device must not be left behind.
+        self.applyConfig(mode, max_speed, bit_order, bits_per_word, extra_flags) catch |err| {
+            const fd = self.fd;
+            self.fd = -1;
+            _ = linux.close(fd);
+            return err;
+        };
+    }
+
+    fn applyConfig(self: *Spi, mode: u8, max_speed: u32, bit_order: BitOrder, bits_per_word: u8, extra_flags: u32) SpiError!void {
         // Set mode
         if (extra_flags > 0xff) {
             var data32: u32 = mode | (if (bit_order == .lsb_first) @as(u32, SPI_LSB_FIRST) else 0) | extra_flags;
-            if (ioctlSimple(self.fd, SPI_IOC_WR_MODE32, @intFromPtr(&data32)) < 0) {
-                const err = getErrnoRaw();
-                _ = linux.close(self.fd);
-                self.fd = -1;
-                self.c_errno = err;
-                return self.setError("Setting SPI mode", .{});
-            }
+            try self.writeIoctl(SPI_IOC_WR_MODE32, @intFromPtr(&data32), "Setting SPI mode");
         } else {
             var data8: u8 = mode | (if (bit_order == .lsb_first) SPI_LSB_FIRST else 0) | @as(u8, @truncate(extra_flags));
-            if (ioctlSimple(self.fd, SPI_IOC_WR_MODE, @intFromPtr(&data8)) < 0) {
-                const err = getErrnoRaw();
-                _ = linux.close(self.fd);
-                self.fd = -1;
-                self.c_errno = err;
-                return self.setError("Setting SPI mode", .{});
-            }
+            try self.writeIoctl(SPI_IOC_WR_MODE, @intFromPtr(&data8), "Setting SPI mode");
         }
 
         // Set max speed
         var speed: u32 = max_speed;
-        if (ioctlSimple(self.fd, SPI_IOC_WR_MAX_SPEED_HZ, @intFromPtr(&speed)) < 0) {
-            const err = getErrnoRaw();
-            _ = linux.close(self.fd);
-            self.fd = -1;
-            self.c_errno = err;
-            return self.setError("Setting SPI max speed", .{});
-        }
+        try self.writeIoctl(SPI_IOC_WR_MAX_SPEED_HZ, @intFromPtr(&speed), "Setting SPI max speed");
 
         // Set bits per word
         var bpw: u8 = bits_per_word;
-        if (ioctlSimple(self.fd, SPI_IOC_WR_BITS_PER_WORD, @intFromPtr(&bpw)) < 0) {
-            const err = getErrnoRaw();
-            _ = linux.close(self.fd);
-            self.fd = -1;
-            self.c_errno = err;
-            return self.setError("Setting SPI bits per word", .{});
-        }
+        try self.writeIoctl(SPI_IOC_WR_BITS_PER_WORD, @intFromPtr(&bpw), "Setting SPI bits per word");
     }
 
     /// Close the SPI device.
     pub fn close(self: *Spi) SpiError!void {
         if (self.fd < 0) return;
-        if (linux.close(self.fd) < 0) {
-            const err = getErrnoRaw();
-            self.fd = -1;
-            self.c_errno = err;
-            return self.setError("Closing SPI device", .{});
-        }
+        const fd = self.fd;
         self.fd = -1;
+        const rc = linux.close(fd);
+        if (linux.errno(rc) != .SUCCESS) {
+            self.c_errno = errnoOf(rc);
+            return self.setError("Closing SPI device", error.close);
+        }
+        self.c_errno = 0;
     }
 
     /// Simple transfer: send `txbuf` and receive into `rxbuf`.
     pub fn transfer(self: *Spi, txbuf: ?[*]const u8, rxbuf: ?[*]u8, len: usize) SpiError!void {
+        try self.checkOpen();
         var xfer: SpiIocTransfer = .{
             .tx_buf = if (txbuf) |p| @intFromPtr(p) else 0,
             .rx_buf = if (rxbuf) |p| @intFromPtr(p) else 0,
@@ -197,16 +189,23 @@ pub const Spi = struct {
         };
 
         const rc = ioctlSimple(self.fd, SPI_IOC_MESSAGE(1), @intFromPtr(&xfer));
-        if (rc < 1) {
-            self.c_errno = getErrnoRaw();
-            return self.setError("SPI transfer", .{});
+        if (rc < 0) {
+            self.c_errno = errnoOf(rc);
+            return self.setError("SPI transfer", error.transfer);
+        }
+        // spidev reports the total number of bytes clocked out.
+        if (@as(usize, @intCast(rc)) != len) {
+            self.c_errno = 0;
+            return self.setError("SPI transfer made no progress or was cut short", error.transfer);
         }
     }
 
     /// Advanced transfer with multiple messages.
     pub fn transferAdvanced(self: *Spi, msgs: []const SpiMsg) SpiError!void {
+        try self.checkOpen();
         // Allocate transfer structs on a fixed buffer (max 16 messages)
         if (msgs.len > 16) return SpiError.arg;
+        if (msgs.len == 0) return;
 
         var xfers: [16]SpiIocTransfer = undefined;
         for (msgs[0..msgs.len], 0..) |msg, i| {
@@ -224,70 +223,90 @@ pub const Spi = struct {
 
         const rc = ioctlSimple(self.fd, SPI_IOC_MESSAGE(@intCast(msgs.len)), @intFromPtr(&xfers));
         if (rc < 0) {
-            self.c_errno = getErrnoRaw();
-            return self.setError("SPI transfer", .{});
+            self.c_errno = errnoOf(rc);
+            return self.setError("SPI transfer", error.transfer);
         }
     }
 
     // -- Getters --
 
-    pub fn getMode(self: *const Spi) SpiError!u8 {
+    pub fn getMode(self: *Spi) SpiError!u8 {
+        try self.checkOpen();
         var data8: u8 = 0;
-        if (ioctlSimple(self.fd, SPI_IOC_RD_MODE, @intFromPtr(&data8)) < 0)
-            return self.setError("Getting SPI mode", .{});
+        const rc = ioctlSimple(self.fd, SPI_IOC_RD_MODE, @intFromPtr(&data8));
+            if (rc < 0) {
+            self.c_errno = errnoOf(rc);
+            return self.setError("Getting SPI mode", error.query);
+        }
         return data8 & (SPI_CPHA | SPI_CPOL);
     }
 
-    pub fn getMaxSpeed(self: *const Spi) SpiError!u32 {
+    pub fn getMaxSpeed(self: *Spi) SpiError!u32 {
+        try self.checkOpen();
         var data32: u32 = 0;
-        if (ioctlSimple(self.fd, SPI_IOC_RD_MAX_SPEED_HZ, @intFromPtr(&data32)) < 0)
-            return self.setError("Getting SPI max speed", .{});
+        const rc = ioctlSimple(self.fd, SPI_IOC_RD_MAX_SPEED_HZ, @intFromPtr(&data32));
+            if (rc < 0) {
+            self.c_errno = errnoOf(rc);
+            return self.setError("Getting SPI max speed", error.query);
+        }
         return data32;
     }
 
-    pub fn getBitOrder(self: *const Spi) SpiError!BitOrder {
+    pub fn getBitOrder(self: *Spi) SpiError!BitOrder {
+        try self.checkOpen();
         var data8: u8 = 0;
-        if (ioctlSimple(self.fd, SPI_IOC_RD_LSB_FIRST, @intFromPtr(&data8)) < 0)
-            return self.setError("Getting SPI bit order", .{});
+        const rc = ioctlSimple(self.fd, SPI_IOC_RD_LSB_FIRST, @intFromPtr(&data8));
+            if (rc < 0) {
+            self.c_errno = errnoOf(rc);
+            return self.setError("Getting SPI bit order", error.query);
+        }
         return if (data8 != 0) .lsb_first else .msb_first;
     }
 
-    pub fn getBitsPerWord(self: *const Spi) SpiError!u8 {
+    pub fn getBitsPerWord(self: *Spi) SpiError!u8 {
+        try self.checkOpen();
         var data8: u8 = 0;
-        if (ioctlSimple(self.fd, SPI_IOC_RD_BITS_PER_WORD, @intFromPtr(&data8)) < 0)
-            return self.setError("Getting SPI bits per word", .{});
+        const rc = ioctlSimple(self.fd, SPI_IOC_RD_BITS_PER_WORD, @intFromPtr(&data8));
+            if (rc < 0) {
+            self.c_errno = errnoOf(rc);
+            return self.setError("Getting SPI bits per word", error.query);
+        }
         return data8;
     }
 
     // -- Setters --
 
     pub fn setMode(self: *Spi, mode: u8) SpiError!void {
-        if (mode & ~0x3 != 0) return SpiError.arg;
+        try self.checkOpen();
+        if (mode & ~@as(u8, SPI_CPHA | SPI_CPOL) != 0) return SpiError.arg;
         var data8: u8 = 0;
-        if (ioctlSimple(self.fd, SPI_IOC_RD_MODE, @intFromPtr(&data8)) < 0)
-            return self.setError("Getting SPI mode", .{});
+        const rc = ioctlSimple(self.fd, SPI_IOC_RD_MODE, @intFromPtr(&data8));
+            if (rc < 0) {
+            self.c_errno = errnoOf(rc);
+            return self.setError("Getting SPI mode", error.query);
+        }
         data8 &= ~(SPI_CPHA | SPI_CPOL);
         data8 |= mode;
-        if (ioctlSimple(self.fd, SPI_IOC_WR_MODE, @intFromPtr(&data8)) < 0)
-            return self.setError("Setting SPI mode", .{});
+        try self.writeIoctl(SPI_IOC_WR_MODE, @intFromPtr(&data8), "Setting SPI mode");
     }
 
     pub fn setMaxSpeed(self: *Spi, max_speed: u32) SpiError!void {
+        try self.checkOpen();
         var speed = max_speed;
-        if (ioctlSimple(self.fd, SPI_IOC_WR_MAX_SPEED_HZ, @intFromPtr(&speed)) < 0)
-            return self.setError("Setting SPI max speed", .{});
+        try self.writeIoctl(SPI_IOC_WR_MAX_SPEED_HZ, @intFromPtr(&speed), "Setting SPI max speed");
     }
 
     pub fn setBitOrder(self: *Spi, bit_order: BitOrder) SpiError!void {
+        try self.checkOpen();
         var data8: u8 = if (bit_order == .lsb_first) 1 else 0;
-        if (ioctlSimple(self.fd, SPI_IOC_WR_LSB_FIRST, @intFromPtr(&data8)) < 0)
-            return self.setError("Setting SPI bit order", .{});
+        try self.writeIoctl(SPI_IOC_WR_LSB_FIRST, @intFromPtr(&data8), "Setting SPI bit order");
     }
 
     pub fn setBitsPerWord(self: *Spi, bits: u8) SpiError!void {
+        try self.checkOpen();
+        if (bits == 0 or bits > 32) return SpiError.arg;
         var bpw = bits;
-        if (ioctlSimple(self.fd, SPI_IOC_WR_BITS_PER_WORD, @intFromPtr(&bpw)) < 0)
-            return self.setError("Setting SPI bits per word", .{});
+        try self.writeIoctl(SPI_IOC_WR_BITS_PER_WORD, @intFromPtr(&bpw), "Setting SPI bits per word");
     }
 
     pub fn getErrno(self: *const Spi) i32 {
@@ -295,7 +314,7 @@ pub const Spi = struct {
     }
 
     pub fn errmsg(self: *const Spi) [:0]const u8 {
-        return @ptrCast(&self.errmsg_buf);
+        return std.mem.sliceTo(&self.errmsg_buf, 0);
     }
 
     pub fn tostring(self: *const Spi, buf: []u8) ![]u8 {
@@ -304,18 +323,33 @@ pub const Spi = struct {
 
     // -- Private helpers --
 
-    fn setError(self: *Spi, comptime msg: []const u8, args: anytype) SpiError {
+    fn checkOpen(self: *Spi) SpiError!void {
+        if (self.fd < 0)
+            return self.setError("Invalid operation: SPI device not open", error.open);
+    }
+
+    /// Run a write ioctl, recording errno on failure.
+    fn writeIoctl(self: *Spi, request: u32, arg: usize, comptime msg: []const u8) SpiError!void {
+        const rc = ioctlSimple(self.fd, request, arg);
+        if (rc < 0) {
+            self.c_errno = errnoOf(rc);
+            return self.setError(msg, error.configure);
+        }
+        self.c_errno = 0;
+    }
+
+    fn setError(self: *Spi, comptime msg: []const u8, err: SpiError) SpiError {
         @memset(&self.errmsg_buf, 0);
-        _ = std.fmt.bufPrint(&self.errmsg_buf, msg, args) catch {};
         if (self.c_errno != 0) {
-            const err_str = strerror(@intCast(self.c_errno));
             _ = std.fmt.bufPrint(
                 &self.errmsg_buf,
                 "{s}: {s} [errno {d}]",
-                .{ msg, err_str, self.c_errno },
+                .{ msg, strerror(@intCast(self.c_errno)), self.c_errno },
             ) catch {};
+        } else {
+            _ = std.fmt.bufPrint(&self.errmsg_buf, "{s}", .{msg}) catch {};
         }
-        return error.configure;
+        return err;
     }
 };
 
@@ -327,24 +361,33 @@ fn ioctlSimple(fd: i32, request: u32, arg: usize) isize {
     return @bitCast(linux.ioctl(fd, request, arg));
 }
 
-fn getErrnoRaw() i32 {
-    return @intCast(@as(isize, @bitCast(linux.E.INTR))); // fallback
+/// Decode the errno packed into a raw syscall return value.
+fn errnoOf(rc: anytype) i32 {
+    return @intFromEnum(linux.errno(rc));
 }
 
 fn strerror(err: u32) []const u8 {
     return switch (err) {
         1 => "Operation not permitted",
         2 => "No such file or directory",
+        4 => "Interrupted system call",
         5 => "I/O error",
         6 => "No such device or address",
         9 => "Bad file descriptor",
+        11 => "Resource temporarily unavailable",
         13 => "Permission denied",
         14 => "Bad address",
         16 => "Device or resource busy",
         19 => "No such device",
         22 => "Invalid argument",
         25 => "Inappropriate ioctl for device",
-        else => "Unknown error",
+        32 => "Broken pipe",
+        // Anything else: the tag name of std.os.linux.E (NOENT, NXIO, ...).
+        else => blk: {
+            if (err > std.math.maxInt(u16)) break :blk "Unknown error";
+            const Tag = @typeInfo(linux.E).@"enum".tag_type;
+            break :blk std.enums.tagName(linux.E, @enumFromInt(@as(Tag, @intCast(err)))) orelse "Unknown error";
+        },
     };
 }
 

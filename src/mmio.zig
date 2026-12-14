@@ -9,7 +9,9 @@ pub const Mmio = struct {
     aligned_base: usize,
     aligned_size: usize,
     ptr: ?[*]u8,
-    errmsg_buf: [96]u8 = @splat(0), //.{0},
+    // Sentinel-terminated so errmsg() can hand out a real [:0]const u8.
+    errmsg_buf: [96:0]u8 = @splat(0),
+    c_errno: i32 = 0,
 
     pub fn init() Mmio {
         return .{ .base = 0, .size = 0, .aligned_base = 0, .aligned_size = 0, .ptr = null };
@@ -20,30 +22,56 @@ pub const Mmio = struct {
     }
 
     pub fn openAdvanced(self: *Mmio, base: usize, size: usize, path: [:0]const u8) MmioError!void {
-        self.* = .{ .base = base, .size = size, .aligned_base = 0, .aligned_size = 0, .ptr = null };
+        // Re-opening must not leak the previous mapping.
+        self.close() catch {};
+        self.* = .{
+            .base = base,
+            .size = size,
+            .aligned_base = 0,
+            .aligned_size = 0,
+            .ptr = null,
+            .errmsg_buf = @splat(0),
+            .c_errno = 0,
+        };
 
         const page_size = std.heap.page_size_min;
         self.aligned_base = base - (base % page_size);
         self.aligned_size = size + (base - self.aligned_base);
 
-        const fd = linux.open(path.ptr, .{ .ACCMODE = .RDWR, .SYNC = true }, 0);
-        if (fd < 0) return self.setError("Opening memory");
-
-        const result = linux.mmap(null, self.aligned_size, linux.PROT.READ | linux.PROT.WRITE, linux.MAP{ .TYPE = .SHARED }, fd, @intCast(self.aligned_base));
-        if (result == linux.MAP_FAILED) {
-            linux.close(fd);
-            return self.setError("Mapping memory");
+        const fd_rc = linux.open(path.ptr, .{ .ACCMODE = .RDWR, .SYNC = true }, 0);
+        if (linux.errno(fd_rc) != .SUCCESS) {
+            self.c_errno = errnoOf(fd_rc);
+            return self.setError("Opening memory", error.open);
         }
-        self.ptr = @ptrCast(result);
-        linux.close(fd);
+        const fd: i32 = @intCast(fd_rc);
+        defer _ = linux.close(fd);
+
+        const prot = linux.PROT{ .READ = true, .WRITE = true };
+        const result = linux.mmap(
+            null,
+            self.aligned_size,
+            prot,
+            linux.MAP{ .TYPE = .SHARED },
+            fd,
+            @intCast(self.aligned_base),
+        );
+        if (linux.errno(result) != .SUCCESS) {
+            self.c_errno = errnoOf(result);
+            return self.setError("Mapping memory", error.open);
+        }
+        self.ptr = @ptrFromInt(result);
     }
 
     pub fn close(self: *Mmio) MmioError!void {
         if (self.ptr) |ptr| {
-            if (linux.munmap(ptr, self.aligned_size) < 0)
-                return self.setError("Unmapping memory");
+            const rc = linux.munmap(ptr, self.aligned_size);
             self.ptr = null;
+            if (linux.errno(rc) != .SUCCESS) {
+                self.c_errno = errnoOf(rc);
+                return self.setError("Unmapping memory", error.close);
+            }
         }
+        self.c_errno = 0;
     }
 
     pub fn getPtr(self: *Mmio) ?[*]u8 {
@@ -52,70 +80,99 @@ pub const Mmio = struct {
     }
 
     pub fn read8(self: *Mmio, offset: usize) MmioError!u8 {
-        const p = self.ptr orelse return MmioError.arg;
-        const off = offset + (self.base - self.aligned_base);
-        if (off + 1 > self.aligned_size) return MmioError.arg;
-        return @as(*volatile u8, @ptrCast(p + off)).*;
+        return (try self.volatilePtr(u8, offset)).*;
     }
 
     pub fn read16(self: *Mmio, offset: usize) MmioError!u16 {
-        const p = self.ptr orelse return MmioError.arg;
-        const off = offset + (self.base - self.aligned_base);
-        if (off + 2 > self.aligned_size) return MmioError.arg;
-        return @as(*volatile u16, @ptrCast(p + off)).*;
+        return (try self.volatilePtr(u16, offset)).*;
     }
 
     pub fn read32(self: *Mmio, offset: usize) MmioError!u32 {
-        const p = self.ptr orelse return MmioError.arg;
-        const off = offset + (self.base - self.aligned_base);
-        if (off + 4 > self.aligned_size) return MmioError.arg;
-        return @as(*volatile u32, @ptrCast(p + off)).*;
+        return (try self.volatilePtr(u32, offset)).*;
     }
 
     pub fn read64(self: *Mmio, offset: usize) MmioError!u64 {
-        const p = self.ptr orelse return MmioError.arg;
-        const off = offset + (self.base - self.aligned_base);
-        if (off + 8 > self.aligned_size) return MmioError.arg;
-        return @as(*volatile u64, @ptrCast(p + off)).*;
+        return (try self.volatilePtr(u64, offset)).*;
     }
 
     pub fn write8(self: *Mmio, offset: usize, value: u8) MmioError!void {
-        const p = self.ptr orelse return MmioError.arg;
-        const off = offset + (self.base - self.aligned_base);
-        if (off + 1 > self.aligned_size) return MmioError.arg;
-        @as(*volatile u8, @ptrCast(p + off)).* = value;
+        (try self.volatilePtr(u8, offset)).* = value;
     }
 
     pub fn write16(self: *Mmio, offset: usize, value: u16) MmioError!void {
-        const p = self.ptr orelse return MmioError.arg;
-        const off = offset + (self.base - self.aligned_base);
-        if (off + 2 > self.aligned_size) return MmioError.arg;
-        @as(*volatile u16, @ptrCast(p + off)).* = value;
+        (try self.volatilePtr(u16, offset)).* = value;
     }
 
     pub fn write32(self: *Mmio, offset: usize, value: u32) MmioError!void {
-        const p = self.ptr orelse return MmioError.arg;
-        const off = offset + (self.base - self.aligned_base);
-        if (off + 4 > self.aligned_size) return MmioError.arg;
-        @as(*volatile u32, @ptrCast(p + off)).* = value;
+        (try self.volatilePtr(u32, offset)).* = value;
     }
 
     pub fn write64(self: *Mmio, offset: usize, value: u64) MmioError!void {
+        (try self.volatilePtr(u64, offset)).* = value;
+    }
+
+    pub fn errmsg(self: *const Mmio) [:0]const u8 {
+        return std.mem.sliceTo(&self.errmsg_buf, 0);
+    }
+
+    pub fn getErrno(self: *const Mmio) i32 {
+        return self.c_errno;
+    }
+
+    /// Bounds- and alignment-checked volatile pointer to a `T` at `offset`.
+    /// `alignCast` is required because the mapping itself is only byte-aligned
+    /// while the callers access it through wider, more strictly aligned types.
+    fn volatilePtr(self: *Mmio, comptime T: type, offset: usize) MmioError!*volatile T {
         const p = self.ptr orelse return MmioError.arg;
         const off = offset + (self.base - self.aligned_base);
-        if (off + 8 > self.aligned_size) return MmioError.arg;
-        @as(*volatile u64, @ptrCast(p + off)).* = value;
+        const len = @sizeOf(T);
+        if (off > self.aligned_size or len > self.aligned_size - off) return MmioError.arg;
+        if (off % @alignOf(T) != 0) return MmioError.arg;
+        return @ptrCast(@alignCast(p + off));
     }
 
-    pub fn errmsg(self: *Mmio) [:0]const u8 {
-        return @ptrCast(&self.errmsg_buf);
-    }
-
-    fn setError(self: *Mmio, msg: []const u8) MmioError {
-        @memcpy(self.errmsg_buf[0..@min(msg.len, 95)], msg[0..@min(msg.len, 95)]);
-        return MmioError.open;
+    fn setError(self: *Mmio, msg: []const u8, err: MmioError) MmioError {
+        @memset(&self.errmsg_buf, 0);
+        if (self.c_errno != 0) {
+            _ = std.fmt.bufPrint(
+                &self.errmsg_buf,
+                "{s}: {s} [errno {d}]",
+                .{ msg, strerror(@intCast(self.c_errno)), self.c_errno },
+            ) catch {};
+        } else {
+            _ = std.fmt.bufPrint(&self.errmsg_buf, "{s}", .{msg}) catch {};
+        }
+        return err;
     }
 };
+
+/// Decode the errno packed into a raw syscall return value.
+fn errnoOf(rc: anytype) i32 {
+    return @intFromEnum(linux.errno(rc));
+}
+
+fn strerror(err: u32) []const u8 {
+    return switch (err) {
+        1 => "Operation not permitted",
+        2 => "No such file or directory",
+        5 => "I/O error",
+        6 => "No such device or address",
+        9 => "Bad file descriptor",
+        11 => "Resource temporarily unavailable",
+        13 => "Permission denied",
+        14 => "Bad address",
+        16 => "Device or resource busy",
+        19 => "No such device",
+        22 => "Invalid argument",
+        28 => "No space left on device",
+        // Anything else: the tag name of std.os.linux.E (NOENT, NXIO, ...).
+        else => blk: {
+            if (err > std.math.maxInt(u16)) break :blk "Unknown error";
+            const Tag = @typeInfo(linux.E).@"enum".tag_type;
+            break :blk std.enums.tagName(linux.E, @enumFromInt(@as(Tag, @intCast(err)))) orelse "Unknown error";
+        },
+    };
+}
 
 // ============================================================================
 // Tests
@@ -180,4 +237,20 @@ test "write without open returns arg error" {
     var m = Mmio.init();
     const result = m.write8(0, 0xFF);
     try std.testing.expectError(MmioError.arg, result);
+}
+
+test "accesses past the mapping are rejected" {
+    var m = Mmio.init();
+    // Fake a mapping so the bounds check is what rejects the access.
+    var backing: [64]u8 = @splat(0);
+    m.ptr = &backing;
+    m.base = 0x1000;
+    m.aligned_base = 0x1000;
+    m.aligned_size = 64;
+
+    try std.testing.expectError(MmioError.arg, m.read32(62));
+    try std.testing.expectError(MmioError.arg, m.write64(60, 0));
+    try std.testing.expectError(MmioError.arg, m.read64(64));
+    // A legal access at the very end still works.
+    try std.testing.expectEqual(@as(u32, 0), try m.read32(60));
 }

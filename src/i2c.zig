@@ -54,7 +54,7 @@ pub const I2cMsg = extern struct {
 
 // I2C RDWR ioctl data — matches kernel struct i2c_rdwr_ioctl_data layout
 const I2cRdwrData = extern struct {
-    msgs: [*]I2cMsg,
+    msgs: [*]const I2cMsg,
     nmsgs: u32,
 };
 
@@ -73,7 +73,7 @@ pub const I2c = struct {
         self.* = .{
             .fd = -1,
             .c_errno = 0,
-            .errmsg_buf = undefined,
+            .errmsg_buf = @splat(0),
             .allocator = allocator,
         };
         return self;
@@ -87,11 +87,12 @@ pub const I2c = struct {
 
     /// Open an I2C device at `path` (e.g. "/dev/i2c-1").
     pub fn open(self: *I2c, path: [*:0]const u8) I2cError!void {
-        self.* = .{
-            .fd = -1,
-            .c_errno = 0,
-            .errmsg_buf = undefined,
-        };
+        // Re-opening must not leak the previous descriptor, and any errno
+        // left behind by a failed close() must not leak into the next message.
+        self.close() catch {};
+        self.fd = -1;
+        self.c_errno = 0;
+        @memset(&self.errmsg_buf, 0);
 
         // Open device read-write
         const fd_rc = linux.open(path, .{ .ACCMODE = .RDWR }, 0);
@@ -134,7 +135,14 @@ pub const I2c = struct {
     /// The caller owns the `msgs` slice and the buffers referenced by each
     /// message's `buf` pointer.  For read messages the kernel writes into
     /// `buf`; for write messages the kernel reads from `buf`.
-    pub fn transfer(self: *I2c, msgs: []I2cMsg) I2cError!void {
+    pub fn transfer(self: *I2c, msgs: []const I2cMsg) I2cError!void {
+        if (self.fd < 0) {
+            self.c_errno = 0;
+            self.setErrMsgNo("Invalid operation: I2C device not open", .{});
+            return error.Transfer;
+        }
+        if (msgs.len == 0) return;
+
         var rdwr_data = I2cRdwrData{
             .msgs = msgs.ptr,
             .nmsgs = @intCast(msgs.len),
@@ -256,7 +264,12 @@ fn strerror(err: u32) []const u8 {
         30 => "Read-only file system",
         32 => "Broken pipe",
         38 => "Function not implemented",
-        else => "Unknown error",
+        // Anything else: the tag name of std.os.linux.E (NOENT, NXIO, ...).
+        else => blk: {
+            if (err > std.math.maxInt(u16)) break :blk "Unknown error";
+            const Tag = @typeInfo(linux.E).@"enum".tag_type;
+            break :blk std.enums.tagName(linux.E, @enumFromInt(@as(Tag, @intCast(err)))) orelse "Unknown error";
+        },
     };
 }
 

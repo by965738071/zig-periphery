@@ -27,6 +27,8 @@ fn _IOWR(comptime nr: u8, comptime size: u32) u32 {
 // GPIO V2 structures (from linux/gpio.h)
 // ============================================================================
 
+// NOTE: field order and sizes must match the kernel UAPI exactly, because
+// @sizeOf() is baked into the ioctl request numbers below.
 const GPIOchipInfo = extern struct {
     name: [32]u8,
     label: [32]u8,
@@ -37,6 +39,7 @@ const GPIOv2LineAttribute = extern struct {
     id: u32,
     padding: u32,
     values_or_debounce: extern union {
+        flags: u64,
         values: u64,
         debounce_period_us: u32,
     },
@@ -49,9 +52,9 @@ const GPIOv2LineConfigAttribute = extern struct {
 
 const GPIOv2LineConfig = extern struct {
     flags: u64,
-    attrs: [10]GPIOv2LineConfigAttribute,
     num_attrs: u32,
     padding: [5]u32,
+    attrs: [10]GPIOv2LineConfigAttribute,
 };
 
 const GPIOv2LineRequest = extern struct {
@@ -59,7 +62,9 @@ const GPIOv2LineRequest = extern struct {
     consumer: [32]u8,
     config: GPIOv2LineConfig,
     num_lines: u32,
+    event_buffer_size: u32,
     padding: [5]u32,
+    fd: i32,
 };
 
 const GPIOv2LineValues = extern struct {
@@ -68,11 +73,11 @@ const GPIOv2LineValues = extern struct {
 };
 
 const GPIOv2LineInfo = extern struct {
-    offset: u32,
-    flags: u32,
     name: [32]u8,
     consumer: [32]u8,
+    offset: u32,
     num_attrs: u32,
+    flags: u64,
     attrs: [10]GPIOv2LineAttribute,
     padding: [4]u32,
 };
@@ -80,38 +85,42 @@ const GPIOv2LineInfo = extern struct {
 const GPIOv2LineEvent = extern struct {
     timestamp_ns: u64,
     id: u32,
-    padding: u32,
+    offset: u32,
+    seqno: u32,
+    line_seqno: u32,
+    padding: [6]u32,
 };
 
 // ============================================================================
 // ioctl commands (computed at comptime from struct sizes)
 // ============================================================================
 const GPIO_GET_CHIPINFO_IOCTL: u32 = _IOR(0x01, @sizeOf(GPIOchipInfo));
-const GPIO_V2_GET_LINEINFO_IOCTL: u32 = _IOWR(0x0A, @sizeOf(GPIOv2LineInfo));
-const GPIO_V2_GET_LINE_IOCTL: u32 = _IOWR(0x0B, @sizeOf(GPIOv2LineRequest));
-const GPIO_V2_LINE_GET_VALUES_IOCTL: u32 = _IOWR(0x0D, @sizeOf(GPIOv2LineValues));
-const GPIO_V2_LINE_SET_VALUES_IOCTL: u32 = _IOWR(0x0E, @sizeOf(GPIOv2LineValues));
+const GPIO_V2_GET_LINEINFO_IOCTL: u32 = _IOWR(0x05, @sizeOf(GPIOv2LineInfo));
+const GPIO_V2_GET_LINE_IOCTL: u32 = _IOWR(0x07, @sizeOf(GPIOv2LineRequest));
+const GPIO_V2_LINE_GET_VALUES_IOCTL: u32 = _IOWR(0x0E, @sizeOf(GPIOv2LineValues));
+const GPIO_V2_LINE_SET_VALUES_IOCTL: u32 = _IOWR(0x0F, @sizeOf(GPIOv2LineValues));
 
 // ============================================================================
-// GPIO V2 line flags (from linux/gpio.h)
+// GPIO V2 line flags (from linux/gpio.h, enum gpio_v2_line_flag)
 // ============================================================================
-const GPIO_V2_LINE_FLAG_INPUT: u64 = 1 << 0;
-const GPIO_V2_LINE_FLAG_OUTPUT: u64 = 1 << 1;
-const GPIO_V2_LINE_FLAG_ACTIVE_LOW: u64 = 1 << 2;
-const GPIO_V2_LINE_FLAG_OPEN_DRAIN: u64 = 1 << 3;
-const GPIO_V2_LINE_FLAG_OPEN_SOURCE: u64 = 1 << 4;
-const GPIO_V2_LINE_FLAG_BIAS_PULL_UP: u64 = 1 << 5;
-const GPIO_V2_LINE_FLAG_BIAS_PULL_DOWN: u64 = 1 << 6;
-const GPIO_V2_LINE_FLAG_BIAS_DISABLED: u64 = 1 << 7;
-const GPIO_V2_LINE_FLAG_EDGE_RISING: u64 = 1 << 8;
-const GPIO_V2_LINE_FLAG_EDGE_FALLING: u64 = 1 << 9;
-const GPIO_V2_LINE_FLAG_EVENT_CLOCK_REALTIME: u64 = 1 << 10;
-const GPIO_V2_LINE_FLAG_EVENT_CLOCK_MONOTONIC: u64 = 1 << 11;
+const GPIO_V2_LINE_FLAG_USED: u64 = 1 << 0;
+const GPIO_V2_LINE_FLAG_ACTIVE_LOW: u64 = 1 << 1;
+const GPIO_V2_LINE_FLAG_INPUT: u64 = 1 << 2;
+const GPIO_V2_LINE_FLAG_OUTPUT: u64 = 1 << 3;
+const GPIO_V2_LINE_FLAG_EDGE_RISING: u64 = 1 << 4;
+const GPIO_V2_LINE_FLAG_EDGE_FALLING: u64 = 1 << 5;
+const GPIO_V2_LINE_FLAG_OPEN_DRAIN: u64 = 1 << 6;
+const GPIO_V2_LINE_FLAG_OPEN_SOURCE: u64 = 1 << 7;
+const GPIO_V2_LINE_FLAG_BIAS_PULL_UP: u64 = 1 << 8;
+const GPIO_V2_LINE_FLAG_BIAS_PULL_DOWN: u64 = 1 << 9;
+const GPIO_V2_LINE_FLAG_BIAS_DISABLED: u64 = 1 << 10;
+const GPIO_V2_LINE_FLAG_EVENT_CLOCK_REALTIME: u64 = 1 << 11;
 const GPIO_V2_LINE_FLAG_EVENT_CLOCK_HTE: u64 = 1 << 12;
 
-// Line attribute IDs
-const GPIO_V2_LINE_ATTR_ID_DEBOUNCE: u32 = 1;
+// Line attribute IDs (enum gpio_v2_line_attr_id)
+const GPIO_V2_LINE_ATTR_ID_FLAGS: u32 = 1;
 const GPIO_V2_LINE_ATTR_ID_OUTPUT_VALUES: u32 = 2;
+const GPIO_V2_LINE_ATTR_ID_DEBOUNCE: u32 = 3;
 
 // Line event IDs
 const GPIO_V2_LINE_EVENT_RISING_EDGE: u32 = 1;
@@ -182,7 +191,8 @@ pub const Gpio = struct {
     bias: Bias,
     drive: Drive,
     inverted: bool,
-    errmsg_buf: [96]u8 = @splat(0),// .{0},
+    // Sentinel-terminated so errmsg() can hand out a real [:0]const u8.
+    errmsg_buf: [96:0]u8 = @splat(0),
     c_errno: i32 = 0,
 
     pub fn init() Gpio {
@@ -228,6 +238,9 @@ pub const Gpio = struct {
     /// Open a GPIO line with advanced configuration.
     pub fn openAdvanced(self: *Gpio, chip_path: [*:0]const u8, line: u32, config: Config) GpioError!void {
         self.close() catch {};
+        // A failed close() leaves an errno behind that must not leak into
+        // the message of the next failure.
+        self.c_errno = 0;
 
         self.line = line;
         self.direction = config.direction;
@@ -239,16 +252,15 @@ pub const Gpio = struct {
         self.inverted = config.inverted;
 
         // Open chip device
-        const chip_fd = linux.open(chip_path, .{ .ACCMODE = .RDWR }, 0);
-        const chip_isize: isize = @bitCast(chip_fd);
-        if (chip_isize < 0) {
-            self.c_errno = @intCast(-chip_isize);
-            return self.setError("Opening GPIO chip");
+        const chip_rc = linux.open(chip_path, .{ .ACCMODE = .RDWR }, 0);
+        if (linux.errno(chip_rc) != .SUCCESS) {
+            self.c_errno = errnoOf(chip_rc);
+            return self.setError("Opening GPIO chip", error.open);
         }
-        self.chip_fd = @intCast(chip_isize);
+        self.chip_fd = @intCast(chip_rc);
 
         // Request line via GPIO v2
-        self.reopen(config) catch |err| {
+        self.reopen(config, error.open) catch |err| {
             _ = linux.close(self.chip_fd);
             self.chip_fd = -1;
             return err;
@@ -257,11 +269,13 @@ pub const Gpio = struct {
 
     /// Read the GPIO line value.
     pub fn read(self: *Gpio) GpioError!bool {
+        try self.checkLine();
         var values = GPIOv2LineValues{ .bits = 0, .mask = 1 };
 
-        if (ioctlSimple(self.line_fd, GPIO_V2_LINE_GET_VALUES_IOCTL, @intFromPtr(&values)) < 0) {
-            self.c_errno = getErrno();
-            return self.setError("Getting line value");
+        const rc = ioctlSimple(self.line_fd, GPIO_V2_LINE_GET_VALUES_IOCTL, @intFromPtr(&values));
+        if (rc < 0) {
+            self.c_errno = errnoOf(rc);
+            return self.setError("Getting line value", error.io);
         }
 
         return (values.bits & 1) != 0;
@@ -269,30 +283,37 @@ pub const Gpio = struct {
 
     /// Write a value to the GPIO line.
     pub fn write(self: *Gpio, value: bool) GpioError!void {
+        try self.checkLine();
         if (self.direction != .out and self.direction != .out_low and self.direction != .out_high)
-            return self.setError("Invalid operation: cannot write to input GPIO");
+            return self.setError("Invalid operation: cannot write to input GPIO", error.invalid_operation);
 
         var values = GPIOv2LineValues{ .bits = if (value) 1 else 0, .mask = 1 };
 
-        if (ioctlSimple(self.line_fd, GPIO_V2_LINE_SET_VALUES_IOCTL, @intFromPtr(&values)) < 0) {
-            self.c_errno = getErrno();
-            return self.setError("Setting line value");
+        const rc = ioctlSimple(self.line_fd, GPIO_V2_LINE_SET_VALUES_IOCTL, @intFromPtr(&values));
+        if (rc < 0) {
+            self.c_errno = errnoOf(rc);
+            return self.setError("Setting line value", error.io);
         }
     }
 
     /// Read an event from the GPIO line (for interrupt-capable inputs).
     pub fn readEvent(self: *Gpio) GpioError!struct { edge: Edge, timestamp_ns: u64 } {
+        try self.checkLine();
         if (self.direction != .in)
-            return self.setError("Invalid operation: cannot read event of output GPIO");
+            return self.setError("Invalid operation: cannot read event of output GPIO", error.invalid_operation);
         if (self.edge == .none)
-            return self.setError("Invalid operation: GPIO edge not set");
+            return self.setError("Invalid operation: GPIO edge not set", error.invalid_operation);
 
         var event: GPIOv2LineEvent = std.mem.zeroes(GPIOv2LineEvent);
         const n = linux.read(self.line_fd, @ptrCast(&event), @sizeOf(GPIOv2LineEvent));
-        const n_isize: isize = @bitCast(n);
-        if (n_isize < @as(isize, @intCast(@sizeOf(GPIOv2LineEvent)))) {
-            self.c_errno = getErrno();
-            return self.setError("Reading GPIO event");
+        if (linux.errno(n) != .SUCCESS) {
+            self.c_errno = errnoOf(n);
+            return self.setError("Reading GPIO event", error.io);
+        }
+        // A whole event is 48 bytes, anything less means the read was cut short.
+        if (n < @sizeOf(GPIOv2LineEvent)) {
+            self.c_errno = 0;
+            return self.setError("Reading GPIO event: short read", error.io);
         }
 
         return .{
@@ -308,37 +329,43 @@ pub const Gpio = struct {
 
     /// Poll the GPIO line for events.
     pub fn poll(self: *Gpio, timeout_ms: i32) GpioError!bool {
+        try self.checkLine();
         if (self.direction != .in)
-            return self.setError("Invalid operation: cannot poll output GPIO");
+            return self.setError("Invalid operation: cannot poll output GPIO", error.invalid_operation);
 
         var pfd = linux.pollfd{ .fd = self.line_fd, .events = linux.POLL.IN | linux.POLL.PRI | linux.POLL.ERR, .revents = 0 };
-        const rc = linux.poll(&pfd, 1, timeout_ms);
-        if (rc < 0) {
-            self.c_errno = getErrno();
-            return self.setError("Polling GPIO line");
+        const rc = linux.poll(@ptrCast(&pfd), 1, timeout_ms);
+        if (linux.errno(rc) != .SUCCESS) {
+            self.c_errno = errnoOf(rc);
+            return self.setError("Polling GPIO line", error.io);
         }
-        return rc > 0;
+        if (rc == 0) return false; // timed out
+        // Poll reported something, but not an event we asked for: the line
+        // (or the whole chip) went away.
+        if (pfd.revents & (linux.POLL.ERR | linux.POLL.HUP | linux.POLL.NVAL) != 0) {
+            self.c_errno = 0;
+            return self.setError("GPIO line hung up", error.io);
+        }
+        return pfd.revents & (linux.POLL.IN | linux.POLL.PRI) != 0;
     }
 
     /// Close the GPIO line and chip.
     pub fn close(self: *Gpio) GpioError!void {
         if (self.line_fd >= 0) {
-            if (linux.close(self.line_fd) < 0) {
-                const err = getErrno();
-                self.line_fd = -1;
-                self.c_errno = err;
-                return self.setError("Closing GPIO line");
-            }
+            const rc = linux.close(self.line_fd);
             self.line_fd = -1;
+            if (linux.errno(rc) != .SUCCESS) {
+                self.c_errno = errnoOf(rc);
+                return self.setError("Closing GPIO line", error.close);
+            }
         }
         if (self.chip_fd >= 0) {
-            if (linux.close(self.chip_fd) < 0) {
-                const err = getErrno();
-                self.chip_fd = -1;
-                self.c_errno = err;
-                return self.setError("Closing GPIO chip");
-            }
+            const rc = linux.close(self.chip_fd);
             self.chip_fd = -1;
+            if (linux.errno(rc) != .SUCCESS) {
+                self.c_errno = errnoOf(rc);
+                return self.setError("Closing GPIO chip", error.close);
+            }
         }
     }
 
@@ -368,40 +395,48 @@ pub const Gpio = struct {
         return self.chip_fd;
     }
 
-    pub fn getName(self: *const Gpio) GpioError![32]u8 {
+    pub fn getName(self: *Gpio) GpioError![32]u8 {
+        try self.checkChip();
         var info: GPIOv2LineInfo = std.mem.zeroes(GPIOv2LineInfo);
         info.offset = self.line;
-        if (ioctlSimple(self.chip_fd, GPIO_V2_GET_LINEINFO_IOCTL, @intFromPtr(&info)) < 0) {
-            self.c_errno = getErrno();
-            return self.setError("Querying GPIO line info");
+        const rc = ioctlSimple(self.chip_fd, GPIO_V2_GET_LINEINFO_IOCTL, @intFromPtr(&info));
+        if (rc < 0) {
+            self.c_errno = errnoOf(rc);
+            return self.setError("Querying GPIO line info", error.query);
         }
         return info.name;
     }
 
-    pub fn getLabel(self: *const Gpio) GpioError![32]u8 {
+    pub fn getLabel(self: *Gpio) GpioError![32]u8 {
+        try self.checkChip();
         var info: GPIOv2LineInfo = std.mem.zeroes(GPIOv2LineInfo);
         info.offset = self.line;
-        if (ioctlSimple(self.chip_fd, GPIO_V2_GET_LINEINFO_IOCTL, @intFromPtr(&info)) < 0) {
-            self.c_errno = getErrno();
-            return self.setError("Querying GPIO line info");
+        const rc = ioctlSimple(self.chip_fd, GPIO_V2_GET_LINEINFO_IOCTL, @intFromPtr(&info));
+        if (rc < 0) {
+            self.c_errno = errnoOf(rc);
+            return self.setError("Querying GPIO line info", error.query);
         }
         return info.consumer;
     }
 
-    pub fn getChipName(self: *const Gpio) GpioError![32]u8 {
+    pub fn getChipName(self: *Gpio) GpioError![32]u8 {
+        try self.checkChip();
         var chip_info: GPIOchipInfo = std.mem.zeroes(GPIOchipInfo);
-        if (ioctlSimple(self.chip_fd, GPIO_GET_CHIPINFO_IOCTL, @intFromPtr(&chip_info)) < 0) {
-            self.c_errno = getErrno();
-            return self.setError("Querying GPIO chip info");
+        const rc = ioctlSimple(self.chip_fd, GPIO_GET_CHIPINFO_IOCTL, @intFromPtr(&chip_info));
+        if (rc < 0) {
+            self.c_errno = errnoOf(rc);
+            return self.setError("Querying GPIO chip info", error.query);
         }
         return chip_info.name;
     }
 
-    pub fn getChipLabel(self: *const Gpio) GpioError![32]u8 {
+    pub fn getChipLabel(self: *Gpio) GpioError![32]u8 {
+        try self.checkChip();
         var chip_info: GPIOchipInfo = std.mem.zeroes(GPIOchipInfo);
-        if (ioctlSimple(self.chip_fd, GPIO_GET_CHIPINFO_IOCTL, @intFromPtr(&chip_info)) < 0) {
-            self.c_errno = getErrno();
-            return self.setError("Querying GPIO chip info");
+        const rc = ioctlSimple(self.chip_fd, GPIO_GET_CHIPINFO_IOCTL, @intFromPtr(&chip_info));
+        if (rc < 0) {
+            self.c_errno = errnoOf(rc);
+            return self.setError("Querying GPIO chip info", error.query);
         }
         return chip_info.label;
     }
@@ -419,12 +454,12 @@ pub const Gpio = struct {
             .drive = self.drive,
             .inverted = self.inverted,
             .label = "periphery",
-        });
+        }, error.configure);
     }
 
     pub fn setEdge(self: *Gpio, edge: Edge) GpioError!void {
         if (self.direction != .in)
-            return self.setError("Invalid operation: cannot set edge on output GPIO");
+            return self.setError("Invalid operation: cannot set edge on output GPIO", error.invalid_operation);
         if (self.edge == edge) return;
         return self.reopen(.{
             .direction = self.direction,
@@ -435,7 +470,7 @@ pub const Gpio = struct {
             .drive = self.drive,
             .inverted = self.inverted,
             .label = "periphery",
-        });
+        }, error.configure);
     }
 
     pub fn setInverted(self: *Gpio, inverted: bool) GpioError!void {
@@ -449,7 +484,7 @@ pub const Gpio = struct {
             .drive = self.drive,
             .inverted = inverted,
             .label = "periphery",
-        });
+        }, error.configure);
     }
 
     pub fn setBias(self: *Gpio, bias: Bias) GpioError!void {
@@ -463,12 +498,12 @@ pub const Gpio = struct {
             .drive = self.drive,
             .inverted = self.inverted,
             .label = "periphery",
-        });
+        }, error.configure);
     }
 
     pub fn setDrive(self: *Gpio, drive: Drive) GpioError!void {
         if (self.direction != .out and drive != .default)
-            return self.setError("Invalid operation: cannot set line drive on input GPIO");
+            return self.setError("Invalid operation: cannot set line drive on input GPIO", error.invalid_operation);
         if (self.drive == drive) return;
         return self.reopen(.{
             .direction = self.direction,
@@ -479,12 +514,12 @@ pub const Gpio = struct {
             .drive = drive,
             .inverted = self.inverted,
             .label = "periphery",
-        });
+        }, error.configure);
     }
 
     pub fn setDebounceUs(self: *Gpio, debounce_us: u32) GpioError!void {
         if (self.direction != .in)
-            return self.setError("Invalid operation: cannot set debounce on output GPIO");
+            return self.setError("Invalid operation: cannot set debounce on output GPIO", error.invalid_operation);
         if (self.debounce_us == debounce_us) return;
         return self.reopen(.{
             .direction = self.direction,
@@ -495,11 +530,11 @@ pub const Gpio = struct {
             .drive = self.drive,
             .inverted = self.inverted,
             .label = "periphery",
-        });
+        }, error.configure);
     }
 
     pub fn errmsg(self: *const Gpio) [:0]const u8 {
-        return @ptrCast(&self.errmsg_buf);
+        return std.mem.sliceTo(&self.errmsg_buf, 0);
     }
 
     pub fn tostring(self: *const Gpio, buf: []u8) ![]u8 {
@@ -508,7 +543,25 @@ pub const Gpio = struct {
 
     // -- Private helpers --
 
-    fn reopen(self: *Gpio, config: Config) GpioError!void {
+    /// Guard for operations that need an already-requested line.
+    fn checkLine(self: *Gpio) GpioError!void {
+        if (self.line_fd < 0)
+            return self.setError("Invalid operation: GPIO line not open", error.invalid_operation);
+    }
+
+    /// Guard for operations that need the chip device (line info queries).
+    fn checkChip(self: *Gpio) GpioError!void {
+        if (self.chip_fd < 0)
+            return self.setError("Invalid operation: GPIO chip not open", error.invalid_operation);
+    }
+
+    /// (Re-)request the line with `config`. `err` selects the error variant
+    /// reported for a failed request: `error.open` during open(),
+    /// `error.configure` from the setters.
+    fn reopen(self: *Gpio, config: Config, err: GpioError) GpioError!void {
+        if (self.chip_fd < 0)
+            return self.setError("Invalid operation: GPIO chip not open", error.open);
+
         var flags: u64 = 0;
 
         // Direction flags
@@ -521,11 +574,12 @@ pub const Gpio = struct {
                 .both => GPIO_V2_LINE_FLAG_EDGE_RISING | GPIO_V2_LINE_FLAG_EDGE_FALLING,
                 .none => 0,
             };
-            // Event clock for input with edge
+            // Event clock for input with edge. There is no MONOTONIC flag:
+            // monotonic is the kernel default when neither flag is set.
             if (config.edge != .none) {
                 flags |= switch (config.event_clock) {
                     .realtime => GPIO_V2_LINE_FLAG_EVENT_CLOCK_REALTIME,
-                    .monotonic => GPIO_V2_LINE_FLAG_EVENT_CLOCK_MONOTONIC,
+                    .monotonic => 0,
                     .hte => GPIO_V2_LINE_FLAG_EVENT_CLOCK_HTE,
                 };
             }
@@ -560,7 +614,9 @@ pub const Gpio = struct {
         // Build line request
         var request: GPIOv2LineRequest = std.mem.zeroes(GPIOv2LineRequest);
         request.offsets[0] = self.line;
-        @memcpy(request.consumer[0..@min(config.label.len, 31)], config.label[0..@min(config.label.len, 31)]);
+        // config.label is a many-item sentinel pointer: it has no `.len`.
+        const label_len = @min(std.mem.len(config.label), request.consumer.len - 1);
+        @memcpy(request.consumer[0..label_len], config.label[0..label_len]);
         request.config.flags = flags;
         request.num_lines = 1;
 
@@ -581,26 +637,27 @@ pub const Gpio = struct {
             request.config.attrs[0].mask = 1;
         }
 
-        if (ioctlSimple(self.chip_fd, GPIO_V2_GET_LINE_IOCTL, @intFromPtr(&request)) < 0) {
-            self.c_errno = getErrno();
-            return self.setError("Opening GPIO line handle");
+        const rc = ioctlSimple(self.chip_fd, GPIO_V2_GET_LINE_IOCTL, @intFromPtr(&request));
+        if (rc < 0) {
+            self.c_errno = errnoOf(rc);
+            return self.setError("Opening GPIO line handle", err);
         }
 
         self.line_fd = request.fd;
     }
 
-    fn setError(self: *Gpio, comptime msg: []const u8) GpioError {
+    fn setError(self: *Gpio, comptime msg: []const u8, err: GpioError) GpioError {
         @memset(&self.errmsg_buf, 0);
-        _ = std.fmt.bufPrint(&self.errmsg_buf, msg, .{}) catch {};
         if (self.c_errno != 0) {
-            const err_str = strerror(@intCast(self.c_errno));
             _ = std.fmt.bufPrint(
                 &self.errmsg_buf,
                 "{s}: {s} [errno {d}]",
-                .{ msg, err_str, self.c_errno },
+                .{ msg, strerror(@intCast(self.c_errno)), self.c_errno },
             ) catch {};
+        } else {
+            _ = std.fmt.bufPrint(&self.errmsg_buf, "{s}", .{msg}) catch {};
         }
-        return error.io;
+        return err;
     }
 };
 
@@ -612,24 +669,33 @@ fn ioctlSimple(fd: i32, request: u32, arg: usize) isize {
     return @bitCast(linux.ioctl(fd, request, arg));
 }
 
-fn getErrno() i32 {
-    return @intCast(@as(isize, @bitCast(linux.E.INTR)));
+/// Decode the errno packed into a raw syscall return value.
+fn errnoOf(rc: anytype) i32 {
+    return @intFromEnum(linux.errno(rc));
 }
 
 fn strerror(err: u32) []const u8 {
     return switch (err) {
         1 => "Operation not permitted",
         2 => "No such file or directory",
+        4 => "Interrupted system call",
         5 => "I/O error",
         6 => "No such device or address",
         9 => "Bad file descriptor",
+        11 => "Resource temporarily unavailable",
         13 => "Permission denied",
         14 => "Bad address",
         16 => "Device or resource busy",
         19 => "No such device",
         22 => "Invalid argument",
         25 => "Inappropriate ioctl for device",
-        else => "Unknown error",
+        32 => "Broken pipe",
+        // Anything else: the tag name of std.os.linux.E (NOENT, NXIO, ...).
+        else => blk: {
+            if (err > std.math.maxInt(u16)) break :blk "Unknown error";
+            const Tag = @typeInfo(linux.E).@"enum".tag_type;
+            break :blk std.enums.tagName(linux.E, @enumFromInt(@as(Tag, @intCast(err)))) orelse "Unknown error";
+        },
     };
 }
 
@@ -659,16 +725,65 @@ test "GPIOv2LineValues layout" {
 }
 
 test "GPIOv2LineRequest layout" {
-    // offsets(64*4=256) + consumer(32) + config(...) + num_lines(4) + padding(20)
-    try std.testing.expect(@sizeOf(GPIOv2LineRequest) > 256);
+    // offsets(64*4=256) + consumer(32) + config(272) + num_lines(4)
+    // + event_buffer_size(4) + padding[5](20) + fd(4)
+    try std.testing.expectEqual(@as(usize, 592), @sizeOf(GPIOv2LineRequest));
     try std.testing.expectEqual(@as(usize, 0), @offsetOf(GPIOv2LineRequest, "offsets"));
     try std.testing.expectEqual(@as(usize, 256), @offsetOf(GPIOv2LineRequest, "consumer"));
+    try std.testing.expectEqual(@as(usize, 288), @offsetOf(GPIOv2LineRequest, "config"));
+    try std.testing.expectEqual(@as(usize, 560), @offsetOf(GPIOv2LineRequest, "num_lines"));
+    try std.testing.expectEqual(@as(usize, 564), @offsetOf(GPIOv2LineRequest, "event_buffer_size"));
+    try std.testing.expectEqual(@as(usize, 588), @offsetOf(GPIOv2LineRequest, "fd"));
 }
 
 test "GPIOv2LineEvent layout" {
-    try std.testing.expectEqual(@as(usize, 16), @sizeOf(GPIOv2LineEvent));
+    // timestamp_ns(8) + id/offset/seqno/line_seqno(16) + padding[6](24)
+    try std.testing.expectEqual(@as(usize, 48), @sizeOf(GPIOv2LineEvent));
     try std.testing.expectEqual(@as(usize, 0), @offsetOf(GPIOv2LineEvent, "timestamp_ns"));
     try std.testing.expectEqual(@as(usize, 8), @offsetOf(GPIOv2LineEvent, "id"));
+    try std.testing.expectEqual(@as(usize, 12), @offsetOf(GPIOv2LineEvent, "offset"));
+    try std.testing.expectEqual(@as(usize, 16), @offsetOf(GPIOv2LineEvent, "seqno"));
+    try std.testing.expectEqual(@as(usize, 20), @offsetOf(GPIOv2LineEvent, "line_seqno"));
+}
+
+test "GPIOv2LineConfig layout" {
+    // flags(8) + num_attrs(4) + padding[5](20) + attrs[10]*24(240)
+    try std.testing.expectEqual(@as(usize, 272), @sizeOf(GPIOv2LineConfig));
+    try std.testing.expectEqual(@as(usize, 0), @offsetOf(GPIOv2LineConfig, "flags"));
+    try std.testing.expectEqual(@as(usize, 8), @offsetOf(GPIOv2LineConfig, "num_attrs"));
+    try std.testing.expectEqual(@as(usize, 32), @offsetOf(GPIOv2LineConfig, "attrs"));
+}
+
+test "GPIOv2LineInfo layout" {
+    // name(32) + consumer(32) + offset(4) + num_attrs(4) + flags(8)
+    // + attrs[10]*16(160) + padding[4](16)
+    try std.testing.expectEqual(@as(usize, 256), @sizeOf(GPIOv2LineInfo));
+    try std.testing.expectEqual(@as(usize, 0), @offsetOf(GPIOv2LineInfo, "name"));
+    try std.testing.expectEqual(@as(usize, 32), @offsetOf(GPIOv2LineInfo, "consumer"));
+    try std.testing.expectEqual(@as(usize, 64), @offsetOf(GPIOv2LineInfo, "offset"));
+    try std.testing.expectEqual(@as(usize, 72), @offsetOf(GPIOv2LineInfo, "flags"));
+}
+
+test "GPIO ioctl numbers match the kernel UAPI" {
+    // _IOWR/_IOR encode direction | size | magic 0xB4 | nr
+    const nr = struct {
+        fn get(cmd: u32) u8 {
+            return @truncate(cmd & 0xff);
+        }
+        fn dir(cmd: u32) u32 {
+            return (cmd >> 30) & 0x3;
+        }
+    };
+    try std.testing.expectEqual(@as(u8, 0x01), nr.get(GPIO_GET_CHIPINFO_IOCTL));
+    try std.testing.expectEqual(@as(u8, 0x05), nr.get(GPIO_V2_GET_LINEINFO_IOCTL));
+    try std.testing.expectEqual(@as(u8, 0x07), nr.get(GPIO_V2_GET_LINE_IOCTL));
+    try std.testing.expectEqual(@as(u8, 0x0E), nr.get(GPIO_V2_LINE_GET_VALUES_IOCTL));
+    try std.testing.expectEqual(@as(u8, 0x0F), nr.get(GPIO_V2_LINE_SET_VALUES_IOCTL));
+    try std.testing.expectEqual(@as(u32, 2), nr.dir(GPIO_GET_CHIPINFO_IOCTL));
+    try std.testing.expectEqual(@as(u32, 3), nr.dir(GPIO_V2_GET_LINE_IOCTL));
+    // size field must carry the real struct size
+    try std.testing.expectEqual(@sizeOf(GPIOv2LineRequest), (GPIO_V2_GET_LINE_IOCTL >> 16) & 0x3FFF);
+    try std.testing.expectEqual(@sizeOf(GPIOv2LineInfo), (GPIO_V2_GET_LINEINFO_IOCTL >> 16) & 0x3FFF);
 }
 
 test "GPIO line flags" {
@@ -677,6 +792,12 @@ test "GPIO line flags" {
     try std.testing.expect(GPIO_V2_LINE_FLAG_OPEN_DRAIN != GPIO_V2_LINE_FLAG_OPEN_SOURCE);
     try std.testing.expect(GPIO_V2_LINE_FLAG_BIAS_PULL_UP != GPIO_V2_LINE_FLAG_BIAS_PULL_DOWN);
     try std.testing.expect(GPIO_V2_LINE_FLAG_EDGE_RISING != GPIO_V2_LINE_FLAG_EDGE_FALLING);
+    // Values from enum gpio_v2_line_flag
+    try std.testing.expectEqual(@as(u64, 1 << 2), GPIO_V2_LINE_FLAG_INPUT);
+    try std.testing.expectEqual(@as(u64, 1 << 3), GPIO_V2_LINE_FLAG_OUTPUT);
+    try std.testing.expectEqual(@as(u64, 1 << 1), GPIO_V2_LINE_FLAG_ACTIVE_LOW);
+    try std.testing.expectEqual(@as(u64, 1 << 8), GPIO_V2_LINE_FLAG_BIAS_PULL_UP);
+    try std.testing.expectEqual(@as(u64, 1 << 11), GPIO_V2_LINE_FLAG_EVENT_CLOCK_REALTIME);
 }
 
 test "Gpio.init() creates default state" {
@@ -697,6 +818,7 @@ test "GPIO line event IDs" {
 }
 
 test "GPIO line attribute IDs" {
-    try std.testing.expectEqual(@as(u32, 1), GPIO_V2_LINE_ATTR_ID_DEBOUNCE);
+    try std.testing.expectEqual(@as(u32, 1), GPIO_V2_LINE_ATTR_ID_FLAGS);
     try std.testing.expectEqual(@as(u32, 2), GPIO_V2_LINE_ATTR_ID_OUTPUT_VALUES);
+    try std.testing.expectEqual(@as(u32, 3), GPIO_V2_LINE_ATTR_ID_DEBOUNCE);
 }

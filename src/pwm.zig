@@ -23,22 +23,30 @@ pub const Polarity = enum {
 // PWM handle
 // ============================================================================
 pub const Pwm = struct {
-    chip: u32,
-    channel: u32,
-    period_ns: u64,
-    errmsg_buf: [96]u8 = @splat(0), //.{0},
+    chip: u32 = 0,
+    channel: u32 = 0,
+    period_ns: u64 = 0,
+    // Distinguishes "chip 0 channel 0" from "not open": a plain
+    // `chip == 0 and channel == 0` test would make close() a no-op for the
+    // most common configuration.
+    is_open: bool = false,
+    // Sentinel-terminated so errmsg() can hand out a real [:0]const u8.
+    errmsg_buf: [96:0]u8 = @splat(0),
     c_errno: i32 = 0,
 
     pub const export_delay_us: u32 = 100_000;
     pub const export_retries: u32 = 10;
 
     pub fn init() Pwm {
-        return .{ .chip = 0, .channel = 0, .period_ns = 0 };
+        return .{};
     }
 
     /// Open a PWM channel. `chip` is the PWM chip number, `channel` is the channel number.
     pub fn open(self: *Pwm, chip: u32, channel: u32) PwmError!void {
-        self.period_ns = 0;
+        self.close() catch {};
+        self.* = .{ .errmsg_buf = @splat(0) };
+        self.chip = chip;
+        self.channel = channel;
 
         // Check if PWM channel directory exists
         var channel_path_buf: [128]u8 = undefined;
@@ -60,16 +68,22 @@ pub const Pwm = struct {
             var buf: [16]u8 = undefined;
             const content = std.fmt.bufPrint(&buf, "{d}\n", .{channel}) catch return PwmError.open;
 
-            writeSysfs(export_path, content) catch return PwmError.open;
+            const export_errno = writeSysfs(export_path, content);
+            if (export_errno != 0) {
+                self.c_errno = export_errno;
+                return self.setError("Exporting PWM channel", error.open);
+            }
 
             // Wait for PWM channel to appear
             var retry: u32 = 0;
             while (retry < export_retries) : (retry += 1) {
                 if (pathExists(channel_path)) break;
-                std.time.sleep(export_delay_us * std.time.ns_per_us);
+                sleepNs(export_delay_us * std.time.ns_per_us);
             }
-            if (retry == export_retries)
+            if (retry == export_retries) {
+                self.setMsg("PWM channel did not appear after export");
                 return PwmError.open;
+            }
 
             // Wait for period file to be writable (udev rules may take time)
             var period_path_buf: [160]u8 = undefined;
@@ -81,20 +95,21 @@ pub const Pwm = struct {
 
             retry = 0;
             while (retry < export_retries) : (retry += 1) {
-                if (openWriteFile(period_path)) |_| break else |_| {}
-                std.time.sleep(export_delay_us * std.time.ns_per_us);
+                if (openWritable(period_path)) break;
+                sleepNs(export_delay_us * std.time.ns_per_us);
             }
         }
 
-        self.chip = chip;
-        self.channel = channel;
-
-        self.period_ns = self.getPeriodNs() catch return PwmError.query;
+        self.is_open = true;
+        self.period_ns = self.getPeriodNs() catch |err| {
+            self.is_open = false;
+            return err;
+        };
     }
 
     /// Close (unexport) the PWM channel.
     pub fn close(self: *Pwm) PwmError!void {
-        if (self.channel == 0 and self.chip == 0) return;
+        if (!self.is_open) return;
 
         var unexport_path_buf: [64]u8 = undefined;
         const unexport_path = std.fmt.bufPrint(
@@ -106,10 +121,17 @@ pub const Pwm = struct {
         var buf: [16]u8 = undefined;
         const content = std.fmt.bufPrint(&buf, "{d}\n", .{self.channel}) catch return PwmError.close;
 
-        writeSysfs(unexport_path, content) catch return PwmError.close;
+        const unexport_errno = writeSysfs(unexport_path, content);
+        if (unexport_errno != 0) {
+            self.c_errno = unexport_errno;
+            return self.setError("Unexporting PWM channel", error.close);
+        }
 
+        self.is_open = false;
         self.chip = 0;
         self.channel = 0;
+        self.period_ns = 0;
+        self.c_errno = 0;
     }
 
     pub fn enable(self: *Pwm) PwmError!void {
@@ -121,44 +143,51 @@ pub const Pwm = struct {
     }
 
     pub fn setEnabled(self: *Pwm, enabled: bool) PwmError!void {
-        if (enabled) {
-            return self.writeAttr("enable", "1\n");
-        } else {
-            return self.writeAttr("enable", "0\n");
-        }
+        try self.checkOpen();
+        return self.writeAttr("enable", if (enabled) "1\n" else "0\n");
     }
 
     pub fn getEnabled(self: *Pwm) PwmError!bool {
-        const val = self.readAttr("enable") catch return PwmError.query;
+        try self.checkOpen();
+        var buf: [32]u8 = undefined;
+        const val = try self.readAttr("enable", &buf);
         return val.len > 0 and val[0] == '1';
     }
 
     pub fn setPeriodNs(self: *Pwm, period_ns: u64) PwmError!void {
+        try self.checkOpen();
+        if (period_ns == 0) return PwmError.arg;
         var buf: [32]u8 = undefined;
         const content = std.fmt.bufPrint(&buf, "{d}\n", .{period_ns}) catch return PwmError.configure;
-        self.writeAttr("period", content) catch return PwmError.configure;
+        try self.writeAttr("period", content);
         self.period_ns = period_ns;
     }
 
     pub fn getPeriodNs(self: *Pwm) PwmError!u64 {
-        const val = self.readAttr("period") catch return PwmError.query;
-        const ns = std.fmt.parseInt(u64, std.mem.trimRight(u8, val, &.{ '\n', 0 }), 10) catch return PwmError.query;
+        try self.checkOpen();
+        var buf: [32]u8 = undefined;
+        const val = try self.readAttr("period", &buf);
+        const ns = std.fmt.parseInt(u64, trimNumeric(val), 10) catch return PwmError.query;
         self.period_ns = ns;
         return ns;
     }
 
     pub fn setDutyCycleNs(self: *Pwm, duty_cycle_ns: u64) PwmError!void {
+        try self.checkOpen();
         var buf: [32]u8 = undefined;
         const content = std.fmt.bufPrint(&buf, "{d}\n", .{duty_cycle_ns}) catch return PwmError.configure;
-        self.writeAttr("duty_cycle", content) catch return PwmError.configure;
+        try self.writeAttr("duty_cycle", content);
     }
 
     pub fn getDutyCycleNs(self: *Pwm) PwmError!u64 {
-        const val = self.readAttr("duty_cycle") catch return PwmError.query;
-        return std.fmt.parseInt(u64, std.mem.trimRight(u8, val, &.{ '\n', 0 }), 10) catch return PwmError.query;
+        try self.checkOpen();
+        var buf: [32]u8 = undefined;
+        const val = try self.readAttr("duty_cycle", &buf);
+        return std.fmt.parseInt(u64, trimNumeric(val), 10) catch return PwmError.query;
     }
 
     pub fn setPeriod(self: *Pwm, period_s: f64) PwmError!void {
+        if (!(period_s > 0.0) or !std.math.isFinite(period_s)) return PwmError.arg;
         return self.setPeriodNs(@intFromFloat(period_s * 1e9));
     }
 
@@ -168,7 +197,10 @@ pub const Pwm = struct {
     }
 
     pub fn setDutyCycle(self: *Pwm, duty_cycle: f64) PwmError!void {
-        if (duty_cycle < 0.0 or duty_cycle > 1.0) return PwmError.arg;
+        if (duty_cycle < 0.0 or duty_cycle > 1.0 or !std.math.isFinite(duty_cycle))
+            return PwmError.arg;
+        // The ratio is relative to the period; make sure we know it.
+        if (self.period_ns == 0) self.period_ns = try self.getPeriodNs();
         const ns = @as(u64, @intFromFloat(@as(f64, @floatFromInt(self.period_ns)) * duty_cycle));
         return self.setDutyCycleNs(ns);
     }
@@ -180,7 +212,7 @@ pub const Pwm = struct {
     }
 
     pub fn setFrequency(self: *Pwm, freq_hz: f64) PwmError!void {
-        if (freq_hz <= 0.0) return PwmError.arg;
+        if (!(freq_hz > 0.0) or !std.math.isFinite(freq_hz)) return PwmError.arg;
         return self.setPeriodNs(@intFromFloat(1e9 / freq_hz));
     }
 
@@ -191,6 +223,7 @@ pub const Pwm = struct {
     }
 
     pub fn setPolarity(self: *Pwm, polarity: Polarity) PwmError!void {
+        try self.checkOpen();
         const buf: []const u8 = switch (polarity) {
             .normal => "normal\n",
             .inversed => "inversed\n",
@@ -199,17 +232,28 @@ pub const Pwm = struct {
     }
 
     pub fn getPolarity(self: *Pwm) PwmError!Polarity {
-        const val = self.readAttr("polarity") catch return PwmError.query;
+        try self.checkOpen();
+        var buf: [32]u8 = undefined;
+        const val = try self.readAttr("polarity", &buf);
         if (std.mem.startsWith(u8, val, "normal")) return Polarity.normal;
         if (std.mem.startsWith(u8, val, "inversed")) return Polarity.inversed;
         return PwmError.query;
     }
 
     pub fn errmsg(self: *const Pwm) [:0]const u8 {
-        return @ptrCast(&self.errmsg_buf);
+        return std.mem.sliceTo(&self.errmsg_buf, 0);
+    }
+
+    pub fn getErrno(self: *const Pwm) i32 {
+        return self.c_errno;
     }
 
     // -- Private helpers --
+
+    fn checkOpen(self: *Pwm) PwmError!void {
+        if (!self.is_open)
+            return self.setError("Invalid operation: PWM channel not open", error.open);
+    }
 
     fn writeAttr(self: *Pwm, attr: []const u8, value: []const u8) PwmError!void {
         var path_buf: [200]u8 = undefined;
@@ -219,14 +263,17 @@ pub const Pwm = struct {
             .{ self.chip, self.channel, attr },
         ) catch return PwmError.configure;
 
-        writeSysfs(path, value) catch |err| {
-            self.c_errno = @intFromError(err);
-            @memcpy(self.errmsg_buf[0..@min(path.len, 95)], path[0..@min(path.len, 95)]);
-            return PwmError.configure;
-        };
+        const err = writeSysfs(path, value);
+        if (err != 0) {
+            self.c_errno = err;
+            return self.setError("Writing PWM attribute", error.configure);
+        }
+        self.c_errno = 0;
     }
 
-    fn readAttr(self: *Pwm, attr: []const u8) PwmError![]const u8 {
+    /// `out` is supplied by the caller: returning a slice of a local buffer
+    /// here would hand out a dangling pointer.
+    fn readAttr(self: *Pwm, attr: []const u8, out: []u8) PwmError![]const u8 {
         var path_buf: [200]u8 = undefined;
         const path = std.fmt.bufPrint(
             &path_buf,
@@ -234,13 +281,40 @@ pub const Pwm = struct {
             .{ self.chip, self.channel, attr },
         ) catch return PwmError.query;
 
-        var buf: [32]u8 = undefined;
-        const n = readSysfs(path, &buf) catch |err| {
-            self.c_errno = @intFromError(err);
-            @memcpy(self.errmsg_buf[0..@min(path.len, 95)], path[0..@min(path.len, 95)]);
-            return PwmError.query;
-        };
-        return buf[0..n];
+        const opened = openSysfs(path, .{ .ACCMODE = .RDONLY });
+        if (opened.fd < 0) {
+            self.c_errno = opened.err;
+            return self.setError("Reading PWM attribute", error.query);
+        }
+        defer _ = linux.close(opened.fd);
+
+        const n = linux.read(opened.fd, out.ptr, out.len);
+        if (linux.errno(n) != .SUCCESS) {
+            self.c_errno = errnoOf(n);
+            return self.setError("Reading PWM attribute", error.query);
+        }
+        self.c_errno = 0;
+        return out[0..n];
+    }
+
+    fn setError(self: *Pwm, comptime msg: []const u8, err: PwmError) PwmError {
+        @memset(&self.errmsg_buf, 0);
+        if (self.c_errno != 0) {
+            _ = std.fmt.bufPrint(
+                &self.errmsg_buf,
+                "{s}: {s} [errno {d}]",
+                .{ msg, strerror(@intCast(self.c_errno)), self.c_errno },
+            ) catch {};
+        } else {
+            _ = std.fmt.bufPrint(&self.errmsg_buf, "{s}", .{msg}) catch {};
+        }
+        return err;
+    }
+
+    fn setMsg(self: *Pwm, comptime msg: []const u8) void {
+        self.c_errno = 0;
+        @memset(&self.errmsg_buf, 0);
+        _ = std.fmt.bufPrint(&self.errmsg_buf, "{s}", .{msg}) catch {};
     }
 };
 
@@ -248,46 +322,100 @@ pub const Pwm = struct {
 // Sysfs helpers
 // ============================================================================
 
-fn pathExists(path: []const u8) bool {
+const OpenResult = struct {
+    fd: i32,
+    err: i32,
+};
+
+/// Open a sysfs path, returning the fd (or -1 with `err` set to errno).
+fn openSysfs(path: []const u8, flags: linux.O) OpenResult {
     var path_buf: [260]u8 = undefined;
+    if (path.len >= path_buf.len) return .{ .fd = -1, .err = @intFromEnum(linux.E.INVAL) };
     @memcpy(path_buf[0..path.len], path);
     path_buf[path.len] = 0;
-    const fd = linux.open(&path_buf, .{ .ACCMODE = .RDONLY, .NOCTTY = true }, 0);
-    if (fd < 0) return false;
-    _ = linux.close(fd);
+    // `path_buf[0..path.len :0]` carries the NUL we just wrote.
+    const rc = linux.open(path_buf[0..path.len :0], flags, 0);
+    if (linux.errno(rc) != .SUCCESS) return .{ .fd = -1, .err = errnoOf(rc) };
+    return .{ .fd = @intCast(rc), .err = 0 };
+}
+
+fn pathExists(path: []const u8) bool {
+    const opened = openSysfs(path, .{ .ACCMODE = .RDONLY, .NOCTTY = true });
+    if (opened.fd < 0) return false;
+    _ = linux.close(opened.fd);
     return true;
 }
 
-fn openWriteFile(path: []const u8) !i32 {
-    var path_buf: [260]u8 = undefined;
-    @memcpy(path_buf[0..path.len], path);
-    path_buf[path.len] = 0;
-    const fd = linux.open(&path_buf, .{ .ACCMODE = .WRONLY }, 0);
-    if (fd < 0) return error.IoError;
-    return fd;
+/// Returns true when `path` could be opened for writing.
+fn openWritable(path: []const u8) bool {
+    const opened = openSysfs(path, .{ .ACCMODE = .WRONLY });
+    if (opened.fd < 0) return false;
+    _ = linux.close(opened.fd);
+    return true;
 }
 
-fn writeSysfs(path: []const u8, content: []const u8) !void {
-    var path_buf: [260]u8 = undefined;
-    @memcpy(path_buf[0..path.len], path);
-    path_buf[path.len] = 0;
-    const fd = linux.open(&path_buf, .{ .ACCMODE = .WRONLY }, 0);
-    if (fd < 0) return error.IoError;
-    defer _ = linux.close(fd);
-    const n = linux.write(fd, content.ptr, content.len);
-    if (n < 0) return error.IoError;
+/// Write `content` to a sysfs attribute. Returns 0 on success, otherwise the
+/// errno that made it fail (0-length writes count as EIO).
+fn writeSysfs(path: []const u8, content: []const u8) i32 {
+    const opened = openSysfs(path, .{ .ACCMODE = .WRONLY });
+    if (opened.fd < 0) return opened.err;
+    defer _ = linux.close(opened.fd);
+
+    const n = linux.write(opened.fd, content.ptr, content.len);
+    if (linux.errno(n) != .SUCCESS) return errnoOf(n);
+    if (n != content.len) return @intFromEnum(linux.E.IO);
+    return 0;
 }
 
-fn readSysfs(path: []const u8, buf: []u8) !usize {
-    var path_buf: [260]u8 = undefined;
-    @memcpy(path_buf[0..path.len], path);
-    path_buf[path.len] = 0;
-    const fd = linux.open(&path_buf, .{ .ACCMODE = .RDONLY }, 0);
-    if (fd < 0) return error.IoError;
-    defer _ = linux.close(fd);
-    const n = linux.read(fd, buf.ptr, buf.len);
-    if (n < 0) return error.IoError;
-    return @intCast(n);
+/// Strip the trailing newline/space/NUL that sysfs appends to numeric values.
+fn trimNumeric(val: []const u8) []const u8 {
+    return std.mem.trimEnd(u8, val, &.{ '\n', '\r', ' ', 0 });
+}
+
+/// Decode the errno packed into a raw syscall return value.
+fn errnoOf(rc: anytype) i32 {
+    return @intFromEnum(linux.errno(rc));
+}
+
+fn strerror(err: u32) []const u8 {
+    return switch (err) {
+        1 => "Operation not permitted",
+        2 => "No such file or directory",
+        4 => "Interrupted system call",
+        5 => "I/O error",
+        6 => "No such device or address",
+        9 => "Bad file descriptor",
+        11 => "Resource temporarily unavailable",
+        13 => "Permission denied",
+        14 => "Bad address",
+        16 => "Device or resource busy",
+        19 => "No such device",
+        22 => "Invalid argument",
+        28 => "No space left on device",
+        // Anything else: the tag name of std.os.linux.E (NOENT, NXIO, ...).
+        else => blk: {
+            if (err > std.math.maxInt(u16)) break :blk "Unknown error";
+            const Tag = @typeInfo(linux.E).@"enum".tag_type;
+            break :blk std.enums.tagName(linux.E, @enumFromInt(@as(Tag, @intCast(err)))) orelse "Unknown error";
+        },
+    };
+}
+
+/// Sleep for `ns` nanoseconds, restarting on EINTR.
+fn sleepNs(ns: u64) void {
+    var req: linux.timespec = .{
+        .sec = @intCast(ns / std.time.ns_per_s),
+        .nsec = @intCast(ns % std.time.ns_per_s),
+    };
+    while (true) {
+        var rem: linux.timespec = undefined;
+        const rc = linux.nanosleep(&req, &rem);
+        switch (linux.errno(rc)) {
+            .SUCCESS => return,
+            .INTR => req = rem,
+            else => return,
+        }
+    }
 }
 
 // ============================================================================
@@ -307,6 +435,8 @@ test "Pwm.init() creates default state" {
     try std.testing.expectEqual(@as(u32, 0), p.chip);
     try std.testing.expectEqual(@as(u32, 0), p.channel);
     try std.testing.expectEqual(@as(u64, 0), p.period_ns);
+    try std.testing.expectEqual(false, p.is_open);
+    try std.testing.expectEqual(@as(i32, 0), p.c_errno);
 }
 
 test "pwm export and unexport sysfs paths" {
@@ -326,7 +456,43 @@ test "pwm channel sysfs path format" {
     try std.testing.expectEqualStrings("/sys/class/pwm/pwmchip1/pwm2/period", path);
 }
 
-test "pathExists returns false for nonexistent path" {
-    // Can't test pathExists without sysfs, verify function exists at comptime
-    comptime { _ = pathExists; }
+test "strerror maps sysfs-relevant errno values" {
+    try std.testing.expectEqualStrings("No such file or directory", strerror(2));
+    try std.testing.expectEqualStrings("Permission denied", strerror(13));
+    try std.testing.expectEqualStrings("Unknown error", strerror(99999));
+}
+
+test "trimNumeric strips sysfs trailing bytes" {
+    try std.testing.expectEqualStrings("1000000", trimNumeric("1000000\n"));
+    try std.testing.expectEqualStrings("1000000", trimNumeric("1000000\r\n"));
+    try std.testing.expectEqualStrings("0", trimNumeric("0"));
+    try std.testing.expectEqualStrings("", trimNumeric(""));
+}
+
+test "closed handle rejects attribute access" {
+    var p = Pwm.init();
+    try std.testing.expectError(PwmError.open, p.setEnabled(true));
+    try std.testing.expectError(PwmError.open, p.getEnabled());
+    try std.testing.expectError(PwmError.open, p.getPeriodNs());
+    try std.testing.expectError(PwmError.open, p.setPeriod(0.001));
+    try std.testing.expectError(PwmError.open, p.setPolarity(.normal));
+}
+
+test "chip 0 channel 0 is a real channel, not a closed handle" {
+    var p = Pwm.init();
+    p.chip = 0;
+    p.channel = 0;
+    p.is_open = true;
+    // close() must attempt the unexport (which fails on a host without
+    // sysfs) rather than silently returning.
+    try std.testing.expectError(PwmError.close, p.close());
+}
+
+test "argument validation" {
+    var p = Pwm.init();
+    p.is_open = true;
+    try std.testing.expectError(PwmError.arg, p.setPeriod(-1.0));
+    try std.testing.expectError(PwmError.arg, p.setFrequency(0.0));
+    try std.testing.expectError(PwmError.arg, p.setDutyCycle(1.5));
+    try std.testing.expectError(PwmError.arg, p.setPeriodNs(0));
 }
