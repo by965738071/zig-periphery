@@ -191,6 +191,13 @@ pub const Gpio = struct {
     bias: Bias,
     drive: Drive,
     inverted: bool,
+    // Keep the consumer label so setters can re-request the line without
+    // silently replacing the caller's label with the default one.
+    label_buf: [32:0]u8 = blk: {
+        var buf: [32:0]u8 = @splat(0);
+        @memcpy(buf[0.."periphery".len], "periphery");
+        break :blk buf;
+    },
     // Sentinel-terminated so errmsg() can hand out a real [:0]const u8.
     errmsg_buf: [96:0]u8 = @splat(0),
     c_errno: i32 = 0,
@@ -250,6 +257,9 @@ pub const Gpio = struct {
         self.bias = config.bias;
         self.drive = config.drive;
         self.inverted = config.inverted;
+        const label_len = @min(std.mem.len(config.label), self.label_buf.len - 1);
+        @memcpy(self.label_buf[0..label_len], config.label[0..label_len]);
+        self.label_buf[label_len] = 0;
 
         // Open chip device
         const chip_rc = linux.open(chip_path, .{ .ACCMODE = .RDWR }, 0);
@@ -284,8 +294,10 @@ pub const Gpio = struct {
     /// Write a value to the GPIO line.
     pub fn write(self: *Gpio, value: bool) GpioError!void {
         try self.checkLine();
-        if (self.direction != .out and self.direction != .out_low and self.direction != .out_high)
+        if (self.direction != .out and self.direction != .out_low and self.direction != .out_high) {
+            self.c_errno = 0;
             return self.setError("Invalid operation: cannot write to input GPIO", error.invalid_operation);
+        }
 
         var values = GPIOv2LineValues{ .bits = if (value) 1 else 0, .mask = 1 };
 
@@ -299,10 +311,14 @@ pub const Gpio = struct {
     /// Read an event from the GPIO line (for interrupt-capable inputs).
     pub fn readEvent(self: *Gpio) GpioError!struct { edge: Edge, timestamp_ns: u64 } {
         try self.checkLine();
-        if (self.direction != .in)
+        if (self.direction != .in) {
+            self.c_errno = 0;
             return self.setError("Invalid operation: cannot read event of output GPIO", error.invalid_operation);
-        if (self.edge == .none)
+        }
+        if (self.edge == .none) {
+            self.c_errno = 0;
             return self.setError("Invalid operation: GPIO edge not set", error.invalid_operation);
+        }
 
         var event: GPIOv2LineEvent = std.mem.zeroes(GPIOv2LineEvent);
         const n = linux.read(self.line_fd, @ptrCast(&event), @sizeOf(GPIOv2LineEvent));
@@ -330,8 +346,10 @@ pub const Gpio = struct {
     /// Poll the GPIO line for events.
     pub fn poll(self: *Gpio, timeout_ms: i32) GpioError!bool {
         try self.checkLine();
-        if (self.direction != .in)
+        if (self.direction != .in) {
+            self.c_errno = 0;
             return self.setError("Invalid operation: cannot poll output GPIO", error.invalid_operation);
+        }
 
         var pfd = linux.pollfd{ .fd = self.line_fd, .events = linux.POLL.IN | linux.POLL.PRI | linux.POLL.ERR, .revents = 0 };
         const rc = linux.poll(@ptrCast(&pfd), 1, timeout_ms);
@@ -351,22 +369,31 @@ pub const Gpio = struct {
 
     /// Close the GPIO line and chip.
     pub fn close(self: *Gpio) GpioError!void {
+        var first_err: ?i32 = null;
+        var first_msg: []const u8 = "";
         if (self.line_fd >= 0) {
-            const rc = linux.close(self.line_fd);
+            const fd = self.line_fd;
             self.line_fd = -1;
+            const rc = linux.close(fd);
             if (linux.errno(rc) != .SUCCESS) {
-                self.c_errno = errnoOf(rc);
-                return self.setError("Closing GPIO line", error.close);
+                first_err = errnoOf(rc);
+                first_msg = "Closing GPIO line";
             }
         }
         if (self.chip_fd >= 0) {
-            const rc = linux.close(self.chip_fd);
+            const fd = self.chip_fd;
             self.chip_fd = -1;
-            if (linux.errno(rc) != .SUCCESS) {
-                self.c_errno = errnoOf(rc);
-                return self.setError("Closing GPIO chip", error.close);
+            const rc = linux.close(fd);
+            if (linux.errno(rc) != .SUCCESS and first_err == null) {
+                first_err = errnoOf(rc);
+                first_msg = "Closing GPIO chip";
             }
         }
+        if (first_err) |err| {
+            self.c_errno = err;
+            return self.setError(first_msg, error.close);
+        }
+        self.c_errno = 0;
     }
 
     // -- Getters --
@@ -453,13 +480,15 @@ pub const Gpio = struct {
             .bias = self.bias,
             .drive = self.drive,
             .inverted = self.inverted,
-            .label = "periphery",
+            .label = @ptrCast(&self.label_buf),
         }, error.configure);
     }
 
     pub fn setEdge(self: *Gpio, edge: Edge) GpioError!void {
-        if (self.direction != .in)
+        if (self.direction != .in) {
+            self.c_errno = 0;
             return self.setError("Invalid operation: cannot set edge on output GPIO", error.invalid_operation);
+        }
         if (self.edge == edge) return;
         return self.reopen(.{
             .direction = self.direction,
@@ -469,7 +498,7 @@ pub const Gpio = struct {
             .bias = self.bias,
             .drive = self.drive,
             .inverted = self.inverted,
-            .label = "periphery",
+            .label = @ptrCast(&self.label_buf),
         }, error.configure);
     }
 
@@ -483,7 +512,7 @@ pub const Gpio = struct {
             .bias = self.bias,
             .drive = self.drive,
             .inverted = inverted,
-            .label = "periphery",
+            .label = @ptrCast(&self.label_buf),
         }, error.configure);
     }
 
@@ -497,13 +526,15 @@ pub const Gpio = struct {
             .bias = bias,
             .drive = self.drive,
             .inverted = self.inverted,
-            .label = "periphery",
+            .label = @ptrCast(&self.label_buf),
         }, error.configure);
     }
 
     pub fn setDrive(self: *Gpio, drive: Drive) GpioError!void {
-        if (self.direction != .out and drive != .default)
+        if (self.direction != .out and drive != .default) {
+            self.c_errno = 0;
             return self.setError("Invalid operation: cannot set line drive on input GPIO", error.invalid_operation);
+        }
         if (self.drive == drive) return;
         return self.reopen(.{
             .direction = self.direction,
@@ -513,13 +544,15 @@ pub const Gpio = struct {
             .bias = self.bias,
             .drive = drive,
             .inverted = self.inverted,
-            .label = "periphery",
+            .label = @ptrCast(&self.label_buf),
         }, error.configure);
     }
 
     pub fn setDebounceUs(self: *Gpio, debounce_us: u32) GpioError!void {
-        if (self.direction != .in)
+        if (self.direction != .in) {
+            self.c_errno = 0;
             return self.setError("Invalid operation: cannot set debounce on output GPIO", error.invalid_operation);
+        }
         if (self.debounce_us == debounce_us) return;
         return self.reopen(.{
             .direction = self.direction,
@@ -529,7 +562,7 @@ pub const Gpio = struct {
             .bias = self.bias,
             .drive = self.drive,
             .inverted = self.inverted,
-            .label = "periphery",
+            .label = @ptrCast(&self.label_buf),
         }, error.configure);
     }
 
@@ -545,12 +578,14 @@ pub const Gpio = struct {
 
     /// Guard for operations that need an already-requested line.
     fn checkLine(self: *Gpio) GpioError!void {
+        self.c_errno = 0;
         if (self.line_fd < 0)
             return self.setError("Invalid operation: GPIO line not open", error.invalid_operation);
     }
 
     /// Guard for operations that need the chip device (line info queries).
     fn checkChip(self: *Gpio) GpioError!void {
+        self.c_errno = 0;
         if (self.chip_fd < 0)
             return self.setError("Invalid operation: GPIO chip not open", error.invalid_operation);
     }
@@ -559,8 +594,10 @@ pub const Gpio = struct {
     /// reported for a failed request: `error.open` during open(),
     /// `error.configure` from the setters.
     fn reopen(self: *Gpio, config: Config, err: GpioError) GpioError!void {
-        if (self.chip_fd < 0)
+        if (self.chip_fd < 0) {
+            self.c_errno = 0;
             return self.setError("Invalid operation: GPIO chip not open", error.open);
+        }
 
         var flags: u64 = 0;
 
@@ -644,9 +681,27 @@ pub const Gpio = struct {
         }
 
         self.line_fd = request.fd;
+
+        // The kernel accepted the new configuration: keep the cached state in
+        // sync with the hardware. Without this, getters and the direction/
+        // edge guards in write()/readEvent() would keep reporting the old
+        // configuration after a setter call.
+        self.syncConfig(config);
     }
 
-    fn setError(self: *Gpio, comptime msg: []const u8, err: GpioError) GpioError {
+    /// Update cached configuration after the kernel accepted a (re)request.
+    /// Kept separate so the state-update logic can be tested without hardware.
+    fn syncConfig(self: *Gpio, config: Config) void {
+        self.direction = config.direction;
+        self.edge = config.edge;
+        self.event_clock = config.event_clock;
+        self.debounce_us = config.debounce_us;
+        self.bias = config.bias;
+        self.drive = config.drive;
+        self.inverted = config.inverted;
+    }
+
+    fn setError(self: *Gpio, msg: []const u8, err: GpioError) GpioError {
         @memset(&self.errmsg_buf, 0);
         if (self.c_errno != 0) {
             _ = std.fmt.bufPrint(
@@ -821,4 +876,35 @@ test "GPIO line attribute IDs" {
     try std.testing.expectEqual(@as(u32, 1), GPIO_V2_LINE_ATTR_ID_FLAGS);
     try std.testing.expectEqual(@as(u32, 2), GPIO_V2_LINE_ATTR_ID_OUTPUT_VALUES);
     try std.testing.expectEqual(@as(u32, 3), GPIO_V2_LINE_ATTR_ID_DEBOUNCE);
+}
+
+test "reopened configuration is reflected in cached state" {
+    var g = Gpio.init();
+    g.syncConfig(.{
+        .direction = .out_high,
+        .edge = .both,
+        .event_clock = .realtime,
+        .debounce_us = 1000,
+        .bias = .pull_up,
+        .drive = .open_drain,
+        .inverted = true,
+    });
+    try std.testing.expectEqual(Direction.out_high, g.getDirection());
+    try std.testing.expectEqual(Edge.both, g.getEdge());
+    try std.testing.expectEqual(@as(u32, 1000), g.debounce_us);
+    try std.testing.expectEqual(Bias.pull_up, g.bias);
+    try std.testing.expectEqual(Drive.open_drain, g.drive);
+    try std.testing.expect(g.getInverted());
+    try std.testing.expectEqual(EventClock.realtime, g.event_clock);
+}
+
+test "setter keeps the caller's consumer label" {
+    var g = Gpio.init();
+    const label_len = @min("my-sensor".len, g.label_buf.len - 1);
+    @memcpy(g.label_buf[0..label_len], "my-sensor"[0..label_len]);
+    g.label_buf[label_len] = 0;
+
+    var cfg = Gpio.Config{};
+    cfg.label = @ptrCast(&g.label_buf);
+    try std.testing.expectEqualStrings("my-sensor", std.mem.sliceTo(cfg.label, 0));
 }

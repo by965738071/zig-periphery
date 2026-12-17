@@ -81,8 +81,9 @@ pub const I2c = struct {
 
     /// Close the device (if open) and free the handle.
     pub fn deinit(self: *I2c) !void {
+        // Always release the handle, even if close() reports an error.
+        defer self.allocator.destroy(self);
         try self.close();
-        self.allocator.destroy(self);
     }
 
     /// Open an I2C device at `path` (e.g. "/dev/i2c-1").
@@ -142,6 +143,7 @@ pub const I2c = struct {
             return error.Transfer;
         }
         if (msgs.len == 0) return;
+        if (msgs.len > std.math.maxInt(u32)) return error.Transfer;
 
         var rdwr_data = I2cRdwrData{
             .msgs = msgs.ptr,

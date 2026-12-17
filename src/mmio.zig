@@ -22,6 +22,15 @@ pub const Mmio = struct {
     }
 
     pub fn openAdvanced(self: *Mmio, base: usize, size: usize, path: [:0]const u8) MmioError!void {
+        return self.openAdvancedAligned(base, size, path, std.heap.page_size_min);
+    }
+
+    /// Like `openAdvanced`, but lets the caller supply the system page size.
+    /// The default (`std.heap.page_size_min`) is 4096 on Linux; pass the real
+    /// page size on platforms/aarch64 kernels configured with 16K or 64K pages.
+    pub fn openAdvancedAligned(self: *Mmio, base: usize, size: usize, path: [:0]const u8, page_size: usize) MmioError!void {
+        if (size == 0 or page_size == 0 or !std.math.isPowerOfTwo(page_size)) return MmioError.arg;
+
         // Re-opening must not leak the previous mapping.
         self.close() catch {};
         self.* = .{
@@ -34,9 +43,10 @@ pub const Mmio = struct {
             .c_errno = 0,
         };
 
-        const page_size = std.heap.page_size_min;
         self.aligned_base = base - (base % page_size);
-        self.aligned_size = size + (base - self.aligned_base);
+        const delta = base - self.aligned_base;
+        if (size > std.math.maxInt(usize) - delta) return MmioError.arg;
+        self.aligned_size = size + delta;
 
         const fd_rc = linux.open(path.ptr, .{ .ACCMODE = .RDWR, .SYNC = true }, 0);
         if (linux.errno(fd_rc) != .SUCCESS) {
@@ -65,11 +75,13 @@ pub const Mmio = struct {
     pub fn close(self: *Mmio) MmioError!void {
         if (self.ptr) |ptr| {
             const rc = linux.munmap(ptr, self.aligned_size);
-            self.ptr = null;
             if (linux.errno(rc) != .SUCCESS) {
+                // Keep the pointer: the mapping is still alive and must be
+                // retried/freed, not orphaned.
                 self.c_errno = errnoOf(rc);
                 return self.setError("Unmapping memory", error.close);
             }
+            self.ptr = null;
         }
         self.c_errno = 0;
     }
@@ -123,11 +135,14 @@ pub const Mmio = struct {
     /// `alignCast` is required because the mapping itself is only byte-aligned
     /// while the callers access it through wider, more strictly aligned types.
     fn volatilePtr(self: *Mmio, comptime T: type, offset: usize) MmioError!*volatile T {
-        const p = self.ptr orelse return MmioError.arg;
+        self.c_errno = 0;
+        const p = self.ptr orelse return self.setError("Invalid operation: memory not mapped", MmioError.arg);
         const off = offset + (self.base - self.aligned_base);
         const len = @sizeOf(T);
-        if (off > self.aligned_size or len > self.aligned_size - off) return MmioError.arg;
-        if (off % @alignOf(T) != 0) return MmioError.arg;
+        if (off > self.aligned_size or len > self.aligned_size - off)
+            return self.setError("MMIO access out of bounds", MmioError.arg);
+        if (off % @alignOf(T) != 0)
+            return self.setError("MMIO access is misaligned", MmioError.arg);
         return @ptrCast(@alignCast(p + off));
     }
 
@@ -253,4 +268,13 @@ test "accesses past the mapping are rejected" {
     try std.testing.expectError(MmioError.arg, m.read64(64));
     // A legal access at the very end still works.
     try std.testing.expectEqual(@as(u32, 0), try m.read32(60));
+    // Failed bounds checks must produce a meaningful error message.
+    try std.testing.expect(std.mem.indexOf(u8, m.errmsg(), "out of bounds") != null);
+}
+
+test "invalid MMIO mapping parameters are rejected" {
+    var m = Mmio.init();
+    try std.testing.expectError(MmioError.arg, m.openAdvancedAligned(0x1000, 0, "/dev/mem", 4096));
+    try std.testing.expectError(MmioError.arg, m.openAdvancedAligned(0x1000, 4096, "/dev/mem", 0));
+    try std.testing.expectError(MmioError.arg, m.openAdvancedAligned(0x1000, 4096, "/dev/mem", 3000));
 }

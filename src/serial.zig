@@ -111,7 +111,8 @@ const B4000000: u32 = 0x100F;
 
 // ioctl constants
 const TIOCINQ: u32 = 0x541B;
-const TIOCOUTQ: u32 = 0x541C;
+// 0x541C is TIOCLINUX; asm-generic defines TIOCOUTQ as 0x5411.
+const TIOCOUTQ: u32 = 0x5411;
 
 // ============================================================================
 // termios struct (simplified for Linux, matches struct termios kernel layout)
@@ -165,6 +166,8 @@ pub const Serial = struct {
             return SerialError.arg;
         const baud_bits: u32 = @intCast(baud_bits_i);
 
+        // Re-opening must not leak an already open descriptor.
+        self.close_port() catch {};
         self.* = .{ .fd = -1 };
 
         // O_NONBLOCK: a blocking open() waits for the DCD modem line when
@@ -362,7 +365,16 @@ pub const Serial = struct {
             self.c_errno = errnoOf(rc);
             return self.setError("Polling serial port", error.io);
         }
-        return rc > 0;
+        if (rc == 0) return false;
+        // poll() also reports these independently of the requested events.
+        if (pfd.revents & (linux.POLL.ERR | linux.POLL.HUP | linux.POLL.NVAL) != 0) {
+            self.c_errno = @intCast(@intFromEnum(if (pfd.revents & linux.POLL.NVAL != 0)
+                linux.E.BADF
+            else
+                linux.E.IO));
+            return self.setError("Serial port hung up", error.io);
+        }
+        return pfd.revents & (linux.POLL.IN | linux.POLL.PRI) != 0;
     }
 
     /// Close the serial port.
@@ -824,7 +836,8 @@ test "closed port operations fail with a message instead of a raw EBADF" {
 
 test "TIOCINQ and TIOCOUTQ ioctl constants" {
     try std.testing.expectEqual(@as(u32, 0x541B), TIOCINQ);
-    try std.testing.expectEqual(@as(u32, 0x541C), TIOCOUTQ);
+    // 0x541C is TIOCLINUX, not TIOCOUTQ.
+    try std.testing.expectEqual(@as(u32, 0x5411), TIOCOUTQ);
 }
 
 test "TCGETS and TCSETS ioctl constants" {

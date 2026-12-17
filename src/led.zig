@@ -42,13 +42,16 @@ pub const Led = struct {
         self.name[self.name_len] = 0;
 
         self.max_brightness = self.getMaxBrightness() catch |err| {
+            // Leave the handle closed: max_brightness == 0 would make
+            // write() silently turn the LED off instead of reporting an error.
+            self.name_len = 0;
             self.max_brightness = 0;
             return err;
         };
     }
 
     pub fn read(self: *Led) LedError!bool {
-        const brightness = self.getBrightness() catch return LedError.io;
+        const brightness = try self.getBrightness();
         return brightness != 0;
     }
 

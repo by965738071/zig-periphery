@@ -102,7 +102,9 @@ pub const Pwm = struct {
 
         self.is_open = true;
         self.period_ns = self.getPeriodNs() catch |err| {
-            self.is_open = false;
+            // Best-effort undo of the export so a failed open does not leave
+            // the channel claimed in sysfs.
+            self.close() catch {};
             return err;
         };
     }
@@ -188,7 +190,7 @@ pub const Pwm = struct {
 
     pub fn setPeriod(self: *Pwm, period_s: f64) PwmError!void {
         if (!(period_s > 0.0) or !std.math.isFinite(period_s)) return PwmError.arg;
-        return self.setPeriodNs(@intFromFloat(period_s * 1e9));
+        return self.setPeriodNs(try checkedU64FromFloat(period_s * 1e9));
     }
 
     pub fn getPeriod(self: *Pwm) PwmError!f64 {
@@ -201,7 +203,7 @@ pub const Pwm = struct {
             return PwmError.arg;
         // The ratio is relative to the period; make sure we know it.
         if (self.period_ns == 0) self.period_ns = try self.getPeriodNs();
-        const ns = @as(u64, @intFromFloat(@as(f64, @floatFromInt(self.period_ns)) * duty_cycle));
+        const ns = try checkedU64FromFloat(@as(f64, @floatFromInt(self.period_ns)) * duty_cycle);
         return self.setDutyCycleNs(ns);
     }
 
@@ -213,7 +215,7 @@ pub const Pwm = struct {
 
     pub fn setFrequency(self: *Pwm, freq_hz: f64) PwmError!void {
         if (!(freq_hz > 0.0) or !std.math.isFinite(freq_hz)) return PwmError.arg;
-        return self.setPeriodNs(@intFromFloat(1e9 / freq_hz));
+        return self.setPeriodNs(try checkedU64FromFloat(1e9 / freq_hz));
     }
 
     pub fn getFrequency(self: *Pwm) PwmError!f64 {
@@ -251,6 +253,7 @@ pub const Pwm = struct {
     // -- Private helpers --
 
     fn checkOpen(self: *Pwm) PwmError!void {
+        self.c_errno = 0;
         if (!self.is_open)
             return self.setError("Invalid operation: PWM channel not open", error.open);
     }
@@ -365,6 +368,15 @@ fn writeSysfs(path: []const u8, content: []const u8) i32 {
     if (linux.errno(n) != .SUCCESS) return errnoOf(n);
     if (n != content.len) return @intFromEnum(linux.E.IO);
     return 0;
+}
+
+/// Convert a non-negative float to u64 without trapping on overflow/NaN.
+fn checkedU64FromFloat(value: f64) PwmError!u64 {
+    const max_as_float: f64 = @floatFromInt(std.math.maxInt(u64));
+    // maxInt(u64) rounds up to 2^64 in f64, which is already out of range.
+    if (!std.math.isFinite(value) or value < 0.0 or value >= max_as_float)
+        return PwmError.arg;
+    return @intFromFloat(value);
 }
 
 /// Strip the trailing newline/space/NUL that sysfs appends to numeric values.
@@ -495,4 +507,14 @@ test "argument validation" {
     try std.testing.expectError(PwmError.arg, p.setFrequency(0.0));
     try std.testing.expectError(PwmError.arg, p.setDutyCycle(1.5));
     try std.testing.expectError(PwmError.arg, p.setPeriodNs(0));
+    // Values that cannot fit in u64 must be rejected instead of trapping.
+    try std.testing.expectError(PwmError.arg, p.setPeriod(1e30));
+    try std.testing.expectError(PwmError.arg, p.setFrequency(1e-300));
+    try std.testing.expectError(PwmError.arg, checkedU64FromFloat(std.math.inf(f64)));
+    try std.testing.expectError(PwmError.arg, checkedU64FromFloat(std.math.nan(f64)));
+}
+
+test "checkedU64FromFloat accepts valid values" {
+    try std.testing.expectEqual(@as(u64, 1_000_000), try checkedU64FromFloat(1e6));
+    try std.testing.expectEqual(@as(u64, 0), try checkedU64FromFloat(0.0));
 }

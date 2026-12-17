@@ -31,14 +31,13 @@ fn _IOR(t: u8, nr: u8, size: u32) u32 {
     return (@as(u32, 2) << 30) | (size << 16) | (@as(u32, t) << 8) | nr;
 }
 
-fn _IOWR(t: u8, nr: u8, size: u32) u32 {
-    return (@as(u32, 3) << 30) | (size << 16) | (@as(u32, t) << 8) | nr;
-}
-
-pub const SPI_IOC_WR_MODE: u32 = _IOW(SPI_IOC_MAGIC, 0, 1);
-pub const SPI_IOC_RD_MODE: u32 = _IOR(SPI_IOC_MAGIC, 0, 1);
-pub const SPI_IOC_WR_MODE32: u32 = _IOW(SPI_IOC_MAGIC, 0, 4);
-pub const SPI_IOC_RD_MODE32: u32 = _IOR(SPI_IOC_MAGIC, 0, 4);
+// The command numbers come from linux/spi/spidev.h: MODE is nr=1 and
+// MODE32 is nr=5. nr=0 belongs to SPI_IOC_MESSAGE(); using it for mode
+// ioctls makes spidev reject every request with -EINVAL.
+pub const SPI_IOC_WR_MODE: u32 = _IOW(SPI_IOC_MAGIC, 1, 1);
+pub const SPI_IOC_RD_MODE: u32 = _IOR(SPI_IOC_MAGIC, 1, 1);
+pub const SPI_IOC_WR_MODE32: u32 = _IOW(SPI_IOC_MAGIC, 5, 4);
+pub const SPI_IOC_RD_MODE32: u32 = _IOR(SPI_IOC_MAGIC, 5, 4);
 pub const SPI_IOC_WR_BITS_PER_WORD: u32 = _IOW(SPI_IOC_MAGIC, 3, 1);
 pub const SPI_IOC_RD_BITS_PER_WORD: u32 = _IOR(SPI_IOC_MAGIC, 3, 1);
 pub const SPI_IOC_WR_MAX_SPEED_HZ: u32 = _IOW(SPI_IOC_MAGIC, 4, 4);
@@ -47,7 +46,9 @@ pub const SPI_IOC_WR_LSB_FIRST: u32 = _IOW(SPI_IOC_MAGIC, 2, 1);
 pub const SPI_IOC_RD_LSB_FIRST: u32 = _IOR(SPI_IOC_MAGIC, 2, 1);
 
 fn SPI_IOC_MESSAGE(n: u32) u32 {
-    return _IOWR(SPI_IOC_MAGIC, 0, @sizeOf(SpiIocTransfer) * n);
+    // Kernel: #define SPI_IOC_MESSAGE(N) _IOW(SPI_IOC_MAGIC, 0, char[SPI_MSGSIZE(N)])
+    // spidev_get_ioc_message() explicitly requires _IOC_DIR == _IOC_WRITE.
+    return _IOW(SPI_IOC_MAGIC, 0, @sizeOf(SpiIocTransfer) * n);
 }
 
 // ============================================================================
@@ -124,6 +125,8 @@ pub const Spi = struct {
         if (mode & ~@as(u8, SPI_CPHA | SPI_CPOL) != 0) return SpiError.arg;
         if (bits_per_word == 0 or bits_per_word > 32) return SpiError.arg;
 
+        // Re-opening must not leak an already open descriptor.
+        self.close() catch {};
         self.* = .{ .fd = -1 };
 
         const rc = linux.open(path, .{ .ACCMODE = .RDWR }, 0);
@@ -178,6 +181,7 @@ pub const Spi = struct {
     /// Simple transfer: send `txbuf` and receive into `rxbuf`.
     pub fn transfer(self: *Spi, txbuf: ?[*]const u8, rxbuf: ?[*]u8, len: usize) SpiError!void {
         try self.checkOpen();
+        if (len > std.math.maxInt(u32)) return SpiError.arg;
         var xfer: SpiIocTransfer = .{
             .tx_buf = if (txbuf) |p| @intFromPtr(p) else 0,
             .rx_buf = if (rxbuf) |p| @intFromPtr(p) else 0,
@@ -209,6 +213,7 @@ pub const Spi = struct {
 
         var xfers: [16]SpiIocTransfer = undefined;
         for (msgs[0..msgs.len], 0..) |msg, i| {
+            if (msg.len > std.math.maxInt(u32)) return SpiError.arg;
             xfers[i] = .{
                 .tx_buf = if (msg.txbuf) |p| @intFromPtr(p) else 0,
                 .rx_buf = if (msg.rxbuf) |p| @intFromPtr(p) else 0,
@@ -324,6 +329,7 @@ pub const Spi = struct {
     // -- Private helpers --
 
     fn checkOpen(self: *Spi) SpiError!void {
+        self.c_errno = 0;
         if (self.fd < 0)
             return self.setError("Invalid operation: SPI device not open", error.open);
     }
@@ -432,14 +438,20 @@ test "SPI_IOC_MESSAGE computed correctly" {
     try std.testing.expect(msg2 > msg1);
 }
 
-test "SPI_IOC_WR_MODE is write ioctl" {
-    // _IOW: dir bits = 1 (write)
-    const dir = (SPI_IOC_WR_MODE >> 30) & 0x3;
-    try std.testing.expectEqual(@as(u32, 1), dir);
+test "SPI mode ioctl numbers match spidev.h" {
+    // linux/spi/spidev.h uses nr=1 for MODE and nr=5 for MODE32.
+    try std.testing.expectEqual(@as(u32, 1), SPI_IOC_WR_MODE & 0xff);
+    try std.testing.expectEqual(@as(u32, 1), SPI_IOC_RD_MODE & 0xff);
+    try std.testing.expectEqual(@as(u32, 5), SPI_IOC_WR_MODE32 & 0xff);
+    try std.testing.expectEqual(@as(u32, 5), SPI_IOC_RD_MODE32 & 0xff);
+    // _IOW: dir bits = 1 (write); _IOR: dir bits = 2 (read).
+    try std.testing.expectEqual(@as(u32, 1), (SPI_IOC_WR_MODE >> 30) & 0x3);
+    try std.testing.expectEqual(@as(u32, 2), (SPI_IOC_RD_MODE >> 30) & 0x3);
 }
 
-test "SPI_IOC_RD_MODE is read ioctl" {
-    // _IOR: dir bits = 2 (read)
-    const dir = (SPI_IOC_RD_MODE >> 30) & 0x3;
-    try std.testing.expectEqual(@as(u32, 2), dir);
+test "SPI_IOC_MESSAGE is a write-only ioctl with nr=0" {
+    const msg1 = SPI_IOC_MESSAGE(1);
+    try std.testing.expectEqual(@as(u32, 1), (msg1 >> 30) & 0x3);
+    try std.testing.expectEqual(@as(u8, 0), @as(u8, @truncate(msg1)));
+    try std.testing.expectEqual(@as(usize, 32), (msg1 >> 16) & 0x3fff);
 }
