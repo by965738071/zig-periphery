@@ -4,7 +4,13 @@
 //! API mirrors the original C c-periphery GPIO module.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const linux = std.os.linux;
+const sys = @import("error.zig");
+
+const ioctlSimple = sys.ioctlSimple;
+const errnoOf = sys.errnoOf;
+const strerror = sys.strerror;
 
 // ============================================================================
 // GPIO v2 ioctl magic (from linux/gpio.h)
@@ -97,6 +103,7 @@ const GPIOv2LineEvent = extern struct {
 const GPIO_GET_CHIPINFO_IOCTL: u32 = _IOR(0x01, @sizeOf(GPIOchipInfo));
 const GPIO_V2_GET_LINEINFO_IOCTL: u32 = _IOWR(0x05, @sizeOf(GPIOv2LineInfo));
 const GPIO_V2_GET_LINE_IOCTL: u32 = _IOWR(0x07, @sizeOf(GPIOv2LineRequest));
+const GPIO_V2_LINE_SET_CONFIG_IOCTL: u32 = _IOWR(0x0D, @sizeOf(GPIOv2LineConfig));
 const GPIO_V2_LINE_GET_VALUES_IOCTL: u32 = _IOWR(0x0E, @sizeOf(GPIOv2LineValues));
 const GPIO_V2_LINE_SET_VALUES_IOCTL: u32 = _IOWR(0x0F, @sizeOf(GPIOv2LineValues));
 
@@ -478,7 +485,11 @@ pub const Gpio = struct {
             .event_clock = self.event_clock,
             .debounce_us = self.debounce_us,
             .bias = self.bias,
-            .drive = self.drive,
+            // Drive flags are only valid together with the OUTPUT flag; the
+            // kernel rejects INPUT | OPEN_DRAIN/OPEN_SOURCE with EINVAL, so a
+            // line that was an open-drain output must drop its drive mode
+            // when it becomes an input.
+            .drive = if (direction == .in) .default else self.drive,
             .inverted = self.inverted,
             .label = @ptrCast(&self.label_buf),
         }, error.configure);
@@ -531,7 +542,10 @@ pub const Gpio = struct {
     }
 
     pub fn setDrive(self: *Gpio, drive: Drive) GpioError!void {
-        if (self.direction != .out and drive != .default) {
+        // Only output lines have a drive configuration; `.out_low`/`.out_high`
+        // are outputs too, so comparing against `.out` alone rejected valid
+        // calls on lines opened as out_low/out_high.
+        if (self.direction == .in and drive != .default) {
             self.c_errno = 0;
             return self.setError("Invalid operation: cannot set line drive on input GPIO", error.invalid_operation);
         }
@@ -590,15 +604,58 @@ pub const Gpio = struct {
             return self.setError("Invalid operation: GPIO chip not open", error.invalid_operation);
     }
 
-    /// (Re-)request the line with `config`. `err` selects the error variant
-    /// reported for a failed request: `error.open` during open(),
+    /// (Re-)request or reconfigure the line with `config`. `err` selects the
+    /// error variant reported on failure: `error.open` during open(),
     /// `error.configure` from the setters.
     fn reopen(self: *Gpio, config: Config, err: GpioError) GpioError!void {
-        if (self.chip_fd < 0) {
-            self.c_errno = 0;
-            return self.setError("Invalid operation: GPIO chip not open", error.open);
+        const line_config = buildLineConfig(config);
+
+        // With an existing request, reconfigure it in place. A line request is
+        // exclusive, so requesting the same line again while the old request is
+        // still open fails with EBUSY. SET_CONFIG changes direction, edge,
+        // bias, drive, debounce and polarity, but not the consumer label.
+        // It only needs the line fd, so no chip-fd check applies here.
+        if (self.line_fd >= 0) {
+            const rc = ioctlSimple(self.line_fd, GPIO_V2_LINE_SET_CONFIG_IOCTL, @intFromPtr(&line_config));
+            if (rc < 0) {
+                self.c_errno = errnoOf(rc);
+                return self.setError("Configuring GPIO line handle", err);
+            }
+            self.syncConfig(config);
+            return;
         }
 
+        // No live request yet (open path): ask the chip for the line.
+        if (self.chip_fd < 0) {
+            self.c_errno = 0;
+            return self.setError("Invalid operation: GPIO chip not open", error.invalid_operation);
+        }
+
+        var request: GPIOv2LineRequest = std.mem.zeroes(GPIOv2LineRequest);
+        request.offsets[0] = self.line;
+        // config.label is a many-item sentinel pointer: it has no `.len`.
+        const label_len = @min(std.mem.len(config.label), request.consumer.len - 1);
+        @memcpy(request.consumer[0..label_len], config.label[0..label_len]);
+        request.config = line_config;
+        request.num_lines = 1;
+
+        const rc = ioctlSimple(self.chip_fd, GPIO_V2_GET_LINE_IOCTL, @intFromPtr(&request));
+        if (rc < 0) {
+            self.c_errno = errnoOf(rc);
+            return self.setError("Opening GPIO line handle", err);
+        }
+        self.line_fd = request.fd;
+
+        // The kernel accepted the new configuration: keep the cached state in
+        // sync with the hardware. Without this, getters and the direction/
+        // edge guards in write()/readEvent() would keep reporting the old
+        // configuration after a setter call.
+        self.syncConfig(config);
+    }
+
+    /// Translate a Config into the kernel's `gpio_v2_line_config`.
+    /// Pure so the flag/attribute encoding can be tested without a chip.
+    fn buildLineConfig(config: Config) GPIOv2LineConfig {
         var flags: u64 = 0;
 
         // Direction flags
@@ -642,51 +699,26 @@ pub const Gpio = struct {
         // Active low
         if (config.inverted) flags |= GPIO_V2_LINE_FLAG_ACTIVE_LOW;
 
-        // Close existing line fd if any
-        if (self.line_fd >= 0) {
-            _ = linux.close(self.line_fd);
-            self.line_fd = -1;
-        }
-
-        // Build line request
-        var request: GPIOv2LineRequest = std.mem.zeroes(GPIOv2LineRequest);
-        request.offsets[0] = self.line;
-        // config.label is a many-item sentinel pointer: it has no `.len`.
-        const label_len = @min(std.mem.len(config.label), request.consumer.len - 1);
-        @memcpy(request.consumer[0..label_len], config.label[0..label_len]);
-        request.config.flags = flags;
-        request.num_lines = 1;
+        var line_config: GPIOv2LineConfig = std.mem.zeroes(GPIOv2LineConfig);
+        line_config.flags = flags;
 
         // For output with initial value
         if (config.direction != .in) {
-            const initial_value = (config.direction == .out_high);
-            request.config.num_attrs = 1;
-            request.config.attrs[0].attr.id = GPIO_V2_LINE_ATTR_ID_OUTPUT_VALUES;
-            request.config.attrs[0].attr.values_or_debounce.values = @intFromBool(initial_value);
-            request.config.attrs[0].mask = 1;
+            line_config.num_attrs = 1;
+            line_config.attrs[0].attr.id = GPIO_V2_LINE_ATTR_ID_OUTPUT_VALUES;
+            line_config.attrs[0].attr.values_or_debounce.values = @intFromBool(config.direction == .out_high);
+            line_config.attrs[0].mask = 1;
         }
 
         // For input with debounce
         if (config.direction == .in and config.debounce_us > 0) {
-            request.config.num_attrs = 1;
-            request.config.attrs[0].attr.id = GPIO_V2_LINE_ATTR_ID_DEBOUNCE;
-            request.config.attrs[0].attr.values_or_debounce.debounce_period_us = config.debounce_us;
-            request.config.attrs[0].mask = 1;
+            line_config.num_attrs = 1;
+            line_config.attrs[0].attr.id = GPIO_V2_LINE_ATTR_ID_DEBOUNCE;
+            line_config.attrs[0].attr.values_or_debounce.debounce_period_us = config.debounce_us;
+            line_config.attrs[0].mask = 1;
         }
 
-        const rc = ioctlSimple(self.chip_fd, GPIO_V2_GET_LINE_IOCTL, @intFromPtr(&request));
-        if (rc < 0) {
-            self.c_errno = errnoOf(rc);
-            return self.setError("Opening GPIO line handle", err);
-        }
-
-        self.line_fd = request.fd;
-
-        // The kernel accepted the new configuration: keep the cached state in
-        // sync with the hardware. Without this, getters and the direction/
-        // edge guards in write()/readEvent() would keep reporting the old
-        // configuration after a setter call.
-        self.syncConfig(config);
+        return line_config;
     }
 
     /// Update cached configuration after the kernel accepted a (re)request.
@@ -715,44 +747,6 @@ pub const Gpio = struct {
         return err;
     }
 };
-
-// ============================================================================
-// Helpers
-// ============================================================================
-
-fn ioctlSimple(fd: i32, request: u32, arg: usize) isize {
-    return @bitCast(linux.ioctl(fd, request, arg));
-}
-
-/// Decode the errno packed into a raw syscall return value.
-fn errnoOf(rc: anytype) i32 {
-    return @intFromEnum(linux.errno(rc));
-}
-
-fn strerror(err: u32) []const u8 {
-    return switch (err) {
-        1 => "Operation not permitted",
-        2 => "No such file or directory",
-        4 => "Interrupted system call",
-        5 => "I/O error",
-        6 => "No such device or address",
-        9 => "Bad file descriptor",
-        11 => "Resource temporarily unavailable",
-        13 => "Permission denied",
-        14 => "Bad address",
-        16 => "Device or resource busy",
-        19 => "No such device",
-        22 => "Invalid argument",
-        25 => "Inappropriate ioctl for device",
-        32 => "Broken pipe",
-        // Anything else: the tag name of std.os.linux.E (NOENT, NXIO, ...).
-        else => blk: {
-            if (err > std.math.maxInt(u16)) break :blk "Unknown error";
-            const Tag = @typeInfo(linux.E).@"enum".tag_type;
-            break :blk std.enums.tagName(linux.E, @enumFromInt(@as(Tag, @intCast(err)))) orelse "Unknown error";
-        },
-    };
-}
 
 // ============================================================================
 // Tests
@@ -832,13 +826,16 @@ test "GPIO ioctl numbers match the kernel UAPI" {
     try std.testing.expectEqual(@as(u8, 0x01), nr.get(GPIO_GET_CHIPINFO_IOCTL));
     try std.testing.expectEqual(@as(u8, 0x05), nr.get(GPIO_V2_GET_LINEINFO_IOCTL));
     try std.testing.expectEqual(@as(u8, 0x07), nr.get(GPIO_V2_GET_LINE_IOCTL));
+    try std.testing.expectEqual(@as(u8, 0x0D), nr.get(GPIO_V2_LINE_SET_CONFIG_IOCTL));
     try std.testing.expectEqual(@as(u8, 0x0E), nr.get(GPIO_V2_LINE_GET_VALUES_IOCTL));
     try std.testing.expectEqual(@as(u8, 0x0F), nr.get(GPIO_V2_LINE_SET_VALUES_IOCTL));
     try std.testing.expectEqual(@as(u32, 2), nr.dir(GPIO_GET_CHIPINFO_IOCTL));
     try std.testing.expectEqual(@as(u32, 3), nr.dir(GPIO_V2_GET_LINE_IOCTL));
+    try std.testing.expectEqual(@as(u32, 3), nr.dir(GPIO_V2_LINE_SET_CONFIG_IOCTL));
     // size field must carry the real struct size
     try std.testing.expectEqual(@sizeOf(GPIOv2LineRequest), (GPIO_V2_GET_LINE_IOCTL >> 16) & 0x3FFF);
     try std.testing.expectEqual(@sizeOf(GPIOv2LineInfo), (GPIO_V2_GET_LINEINFO_IOCTL >> 16) & 0x3FFF);
+    try std.testing.expectEqual(@sizeOf(GPIOv2LineConfig), (GPIO_V2_LINE_SET_CONFIG_IOCTL >> 16) & 0x3FFF);
 }
 
 test "GPIO line flags" {
@@ -907,4 +904,154 @@ test "setter keeps the caller's consumer label" {
     var cfg = Gpio.Config{};
     cfg.label = @ptrCast(&g.label_buf);
     try std.testing.expectEqualStrings("my-sensor", std.mem.sliceTo(cfg.label, 0));
+}
+
+test "setDrive accepts out_low and out_high as outputs" {
+    // The guard used to compare against `.out` only, so a line opened as
+    // out_low/out_high was treated as an input and its drive could not be set.
+    for ([_]Direction{ .out, .out_low, .out_high }) |dir| {
+        var g = Gpio.init();
+        g.direction = dir;
+        // Neither a line nor a chip is open, so reopen() reports the
+        // documented not-open failure instead of the "input GPIO" guard we
+        // are testing against.
+        try std.testing.expectError(error.invalid_operation, g.setDrive(.open_drain));
+        try std.testing.expect(std.mem.indexOf(u8, g.errmsg(), "GPIO chip not open") != null);
+    }
+
+    // Inputs still reject any non-default drive.
+    var input = Gpio.init();
+    try std.testing.expectError(error.invalid_operation, input.setDrive(.open_drain));
+    try std.testing.expect(std.mem.indexOf(u8, input.errmsg(), "input GPIO") != null);
+    // `default` is always allowed, which makes it a no-op for inputs.
+    try input.setDrive(.default);
+}
+
+test "reopen without a line prefers the chip path" {
+    var g = Gpio.init();
+    g.chip_fd = -1;
+    try std.testing.expectError(error.invalid_operation, g.reopen(.{
+        .direction = .out,
+        .edge = .none,
+        .event_clock = .realtime,
+        .debounce_us = 0,
+        .bias = .default,
+        .drive = .open_drain,
+        .inverted = false,
+        .label = "periphery",
+    }, error.configure));
+    try std.testing.expectEqual(@as(i32, -1), g.line_fd);
+    // The cached configuration must not change on failure.
+    try std.testing.expectEqual(Direction.in, g.direction);
+    try std.testing.expectEqual(Drive.default, g.drive);
+}
+
+test "reopen with a live line reconfigures it in place" {
+    // A line request is exclusive, so the old code closed the fd and
+    // re-requested the line, which fails with EBUSY on a real kernel. With a
+    // live fd reopen() must go through SET_CONFIG instead: the fd survives and
+    // the chip fd is not consulted (so no chip-not-open error is reported).
+    // Reaching the ioctl requires Linux: elsewhere the syscall is not present
+    // and the call would be killed with SIGSYS rather than returning an error.
+    if (builtin.os.tag != .linux) return;
+
+    var g = Gpio.init();
+    g.line_fd = 7;
+    g.chip_fd = -1;
+    const result = g.reopen(.{
+        .direction = .out,
+        .edge = .none,
+        .event_clock = .realtime,
+        .debounce_us = 0,
+        .bias = .default,
+        .drive = .open_drain,
+        .inverted = false,
+        .label = "periphery",
+    }, error.configure);
+    if (result) |_| {
+        // If the (invalid) fd somehow worked, the cached state must reflect
+        // the new configuration.
+        try std.testing.expectEqual(Direction.out, g.direction);
+        try std.testing.expectEqual(Drive.open_drain, g.drive);
+    } else |err| {
+        // An invalid fd fails with EBADF: the error is the caller-selected
+        // variant and the fd stays untouched.
+        try std.testing.expectEqual(error.configure, err);
+        try std.testing.expect(std.mem.indexOf(u8, g.errmsg(), "Configuring GPIO line handle") != null);
+        try std.testing.expectEqual(Direction.in, g.direction);
+    }
+    try std.testing.expectEqual(@as(i32, 7), g.line_fd);
+}
+
+test "buildLineConfig encodes input direction and edge flags" {
+    const plain = Gpio.buildLineConfig(.{ .direction = .in });
+    try std.testing.expectEqual(GPIO_V2_LINE_FLAG_INPUT, plain.flags);
+    // No edge, so no edge or event-clock flags.
+    try std.testing.expectEqual(@as(u64, 0), plain.flags & (GPIO_V2_LINE_FLAG_EDGE_RISING | GPIO_V2_LINE_FLAG_EDGE_FALLING));
+    try std.testing.expectEqual(@as(u64, 0), plain.flags & (GPIO_V2_LINE_FLAG_EVENT_CLOCK_REALTIME | GPIO_V2_LINE_FLAG_EVENT_CLOCK_HTE));
+    try std.testing.expectEqual(@as(u32, 0), plain.num_attrs);
+
+    const both = Gpio.buildLineConfig(.{ .direction = .in, .edge = .both, .event_clock = .realtime });
+    try std.testing.expectEqual(
+        GPIO_V2_LINE_FLAG_INPUT | GPIO_V2_LINE_FLAG_EDGE_RISING |
+            GPIO_V2_LINE_FLAG_EDGE_FALLING | GPIO_V2_LINE_FLAG_EVENT_CLOCK_REALTIME,
+        both.flags,
+    );
+
+    // Monotonic is the kernel default and therefore has no flag of its own.
+    const monotonic = Gpio.buildLineConfig(.{ .direction = .in, .edge = .rising, .event_clock = .monotonic });
+    try std.testing.expectEqual(GPIO_V2_LINE_FLAG_INPUT | GPIO_V2_LINE_FLAG_EDGE_RISING, monotonic.flags);
+
+    const hte = Gpio.buildLineConfig(.{ .direction = .in, .edge = .falling, .event_clock = .hte });
+    try std.testing.expectEqual(
+        GPIO_V2_LINE_FLAG_INPUT | GPIO_V2_LINE_FLAG_EDGE_FALLING | GPIO_V2_LINE_FLAG_EVENT_CLOCK_HTE,
+        hte.flags,
+    );
+}
+
+test "buildLineConfig maps bias, drive and polarity" {
+    const pulled_up = Gpio.buildLineConfig(.{ .direction = .in, .bias = .pull_up });
+    try std.testing.expectEqual(GPIO_V2_LINE_FLAG_BIAS_PULL_UP, pulled_up.flags & GPIO_V2_LINE_FLAG_BIAS_PULL_UP);
+
+    const pulled_down = Gpio.buildLineConfig(.{ .direction = .in, .bias = .pull_down });
+    try std.testing.expectEqual(GPIO_V2_LINE_FLAG_BIAS_PULL_DOWN, pulled_down.flags & GPIO_V2_LINE_FLAG_BIAS_PULL_DOWN);
+
+    const disabled = Gpio.buildLineConfig(.{ .direction = .in, .bias = .disable });
+    try std.testing.expectEqual(GPIO_V2_LINE_FLAG_BIAS_DISABLED, disabled.flags & GPIO_V2_LINE_FLAG_BIAS_DISABLED);
+
+    const drain = Gpio.buildLineConfig(.{ .direction = .out, .drive = .open_drain });
+    try std.testing.expectEqual(GPIO_V2_LINE_FLAG_OUTPUT, drain.flags & GPIO_V2_LINE_FLAG_OUTPUT);
+    try std.testing.expectEqual(GPIO_V2_LINE_FLAG_OPEN_DRAIN, drain.flags & GPIO_V2_LINE_FLAG_OPEN_DRAIN);
+
+    const source = Gpio.buildLineConfig(.{ .direction = .out, .drive = .open_source });
+    try std.testing.expectEqual(GPIO_V2_LINE_FLAG_OPEN_SOURCE, source.flags & GPIO_V2_LINE_FLAG_OPEN_SOURCE);
+
+    const inverted = Gpio.buildLineConfig(.{ .direction = .in, .inverted = true });
+    try std.testing.expectEqual(GPIO_V2_LINE_FLAG_ACTIVE_LOW, inverted.flags & GPIO_V2_LINE_FLAG_ACTIVE_LOW);
+
+    const normal = Gpio.buildLineConfig(.{ .direction = .in });
+    try std.testing.expectEqual(@as(u64, 0), normal.flags & GPIO_V2_LINE_FLAG_ACTIVE_LOW);
+}
+
+test "buildLineConfig sets output values and debounce attributes" {
+    // Output lines carry their initial level in an OUTPUT_VALUES attribute.
+    for ([_]Direction{ .out, .out_low, .out_high }) |dir| {
+        const cfg = Gpio.buildLineConfig(.{ .direction = dir });
+        try std.testing.expectEqual(@as(u32, 1), cfg.num_attrs);
+        try std.testing.expectEqual(GPIO_V2_LINE_ATTR_ID_OUTPUT_VALUES, cfg.attrs[0].attr.id);
+        try std.testing.expectEqual(@as(u64, 1), cfg.attrs[0].mask);
+        const expected: u64 = if (dir == .out_high) 1 else 0;
+        try std.testing.expectEqual(expected, cfg.attrs[0].attr.values_or_debounce.values);
+    }
+
+    // Debounce only applies to inputs and is reported as its own attribute.
+    const debounced = Gpio.buildLineConfig(.{ .direction = .in, .debounce_us = 5000 });
+    try std.testing.expectEqual(@as(u32, 1), debounced.num_attrs);
+    try std.testing.expectEqual(GPIO_V2_LINE_ATTR_ID_DEBOUNCE, debounced.attrs[0].attr.id);
+    try std.testing.expectEqual(@as(u64, 1), debounced.attrs[0].mask);
+    try std.testing.expectEqual(@as(u32, 5000), debounced.attrs[0].attr.values_or_debounce.debounce_period_us);
+
+    // Zero debounce means no attribute at all.
+    const no_debounce = Gpio.buildLineConfig(.{ .direction = .in, .debounce_us = 0 });
+    try std.testing.expectEqual(@as(u32, 0), no_debounce.num_attrs);
 }

@@ -20,6 +20,11 @@
 //! Linux only: every call goes through std.os.linux, no libc involved.
 
 const std = @import("std");
+const sys = @import("error.zig");
+
+const ioctlSimple = sys.ioctlSimple;
+const errnoOf = sys.errnoOf;
+const strerror = sys.strerror;
 const linux = std.os.linux;
 
 // ============================================================================
@@ -115,8 +120,13 @@ const TIOCINQ: u32 = 0x541B;
 const TIOCOUTQ: u32 = 0x5411;
 
 // ============================================================================
-// termios struct (simplified for Linux, matches struct termios kernel layout)
+// termios struct (asm-generic/termbits.h kernel layout)
 // ============================================================================
+// The kernel's struct termios is 36 bytes: four u32 flag words, the line
+// discipline byte and the 19 control characters. glibc's `struct termios`
+// adds c_ispeed/c_ospeed on top (44 bytes), but TCGETS/TCSETS speak the
+// kernel layout - passing the larger struct made every ioctl fail with
+// EINVAL (or silently write past the expected size).
 const Termios = extern struct {
     iflag: u32,
     oflag: u32,
@@ -124,8 +134,6 @@ const Termios = extern struct {
     lflag: u32,
     line: u8,
     cc: [19]u8,
-    ispeed: u32,
-    ospeed: u32,
 };
 
 // ============================================================================
@@ -180,9 +188,17 @@ pub const Serial = struct {
         }
         self.fd = @intCast(orc);
 
-        const frc = linux.fcntl(self.fd, linux.F.SETFL, 0);
+        const frc = linux.fcntl(self.fd, linux.F.GETFL, 0);
         if (linux.errno(frc) != .SUCCESS) {
             self.c_errno = errnoOf(frc);
+            return self.abortOpen("Reading file status flags", error.configure);
+        }
+        // F_SETFL with 0 would clear O_RDWR as well; clear only O_NONBLOCK.
+        var flags: linux.O = @bitCast(@as(u32, @truncate(frc)));
+        flags.NONBLOCK = false;
+        const sfrc = linux.fcntl(self.fd, linux.F.SETFL, @as(u32, @bitCast(flags)));
+        if (linux.errno(sfrc) != .SUCCESS) {
+            self.c_errno = errnoOf(sfrc);
             return self.abortOpen("Clearing O_NONBLOCK", error.configure);
         }
 
@@ -199,8 +215,8 @@ pub const Serial = struct {
 
         // VMIN=1/VTIME=0: read() blocks until at least one byte arrived.
         // Every read is gated by poll() first, so this cannot hang.
-        t.cc[@intFromEnum(linux.V.MIN)] = 1;
-        t.cc[@intFromEnum(linux.V.TIME)] = 0;
+        t.cc[@backingInt(linux.V.MIN)] = 1;
+        t.cc[@backingInt(linux.V.TIME)] = 0;
 
         const src = ioctlSimple(self.fd, TCSETS, @intFromPtr(&t));
         if (src < 0) {
@@ -246,7 +262,7 @@ pub const Serial = struct {
         // The peer is gone: no data will ever arrive, report it instead of
         // blocking in read() (the C drivers treat it as a read error too).
         if (pfd.revents & (linux.POLL.ERR | linux.POLL.HUP | linux.POLL.NVAL) != 0) {
-            self.c_errno = @intCast(@intFromEnum(if (pfd.revents & linux.POLL.NVAL != 0)
+            self.c_errno = @intCast(@backingInt(if (pfd.revents & linux.POLL.NVAL != 0)
                 linux.E.BADF
             else
                 linux.E.IO));
@@ -261,7 +277,7 @@ pub const Serial = struct {
         // VMIN=1: a zero-length read means the other end hung up, not a
         // timeout - report it so callers can reconnect (uart.zig contract).
         if (n == 0 and buf.len != 0) {
-            self.c_errno = @intCast(@intFromEnum(linux.E.IO));
+            self.c_errno = @intCast(@backingInt(linux.E.IO));
             return self.setError("Serial port hung up", error.io);
         }
         return n;
@@ -368,7 +384,7 @@ pub const Serial = struct {
         if (rc == 0) return false;
         // poll() also reports these independently of the requested events.
         if (pfd.revents & (linux.POLL.ERR | linux.POLL.HUP | linux.POLL.NVAL) != 0) {
-            self.c_errno = @intCast(@intFromEnum(if (pfd.revents & linux.POLL.NVAL != 0)
+            self.c_errno = @intCast(@backingInt(if (pfd.revents & linux.POLL.NVAL != 0)
                 linux.E.BADF
             else
                 linux.E.IO));
@@ -510,13 +526,10 @@ fn applyLineSettings(
 }
 
 /// Put the baud rate into c_cflag's CBAUD field. The legacy TCSETS/TCGETS
-/// ioctls ignore ispeed/ospeed, so this is what actually sets the rate.
+/// ioctls only look at c_cflag; the kernel termios has no ispeed/ospeed
+/// fields at all.
 fn applyBaud(t: *Termios, baud_bits: u32) void {
     t.cflag = (t.cflag & ~CBAUD) | (baud_bits & CBAUD);
-    // Kept for struct consistency (glibc's tcsetattr fills these); the
-    // legacy TCSETS path ignores them.
-    t.ispeed = baud_bits;
-    t.ospeed = baud_bits;
 }
 
 // ============================================================================
@@ -594,45 +607,6 @@ fn bitsToBaudrate(bits: u32) u32 {
         B3500000 => 3500000,
         B4000000 => 4000000,
         else => 0,
-    };
-}
-
-// ============================================================================
-// Helpers
-// ============================================================================
-
-fn ioctlSimple(fd: i32, request: u32, arg: usize) isize {
-    return @bitCast(linux.ioctl(fd, request, arg));
-}
-
-/// errno encoded in a raw std.os.linux syscall return value (0 = success).
-fn errnoOf(rc: anytype) i32 {
-    return @intCast(@intFromEnum(linux.errno(rc)));
-}
-
-fn strerror(err: u32) []const u8 {
-    return switch (err) {
-        1 => "Operation not permitted",
-        2 => "No such file or directory",
-        3 => "No such process",
-        4 => "Interrupted system call",
-        5 => "I/O error",
-        6 => "No such device or address",
-        9 => "Bad file descriptor",
-        11 => "Resource temporarily unavailable",
-        13 => "Permission denied",
-        14 => "Bad address",
-        16 => "Device or resource busy",
-        19 => "No such device",
-        22 => "Invalid argument",
-        25 => "Inappropriate ioctl for device",
-        32 => "Broken pipe",
-        // Anything else: the tag name of std.os.linux.E (NOENT, NXIO, ...).
-        else => blk: {
-            if (err > std.math.maxInt(u16)) break :blk "Unknown error";
-            const Tag = @typeInfo(linux.E).@"enum".tag_type;
-            break :blk std.enums.tagName(linux.E, @enumFromInt(@as(Tag, @intCast(err)))) orelse "Unknown error";
-        },
     };
 }
 
@@ -764,32 +738,11 @@ test "applyBaud writes CBAUD without touching the rest of c_cflag" {
     applyBaud(&t, B115200);
     try std.testing.expectEqual(B115200, t.cflag & CBAUD);
     try std.testing.expectEqual(other_bits, t.cflag & ~CBAUD);
-    try std.testing.expectEqual(B115200, t.ispeed);
-    try std.testing.expectEqual(B115200, t.ospeed);
 
     // A second call replaces the rate instead of accumulating bits.
     applyBaud(&t, B9600);
     try std.testing.expectEqual(B9600, t.cflag & CBAUD);
     try std.testing.expectEqual(other_bits, t.cflag & ~CBAUD);
-}
-
-test "errnoOf: decodes packed syscall returns" {
-    // A failed syscall reports -errno, a success reports the raw value.
-    try std.testing.expectEqual(@as(i32, 2), errnoOf(@as(usize, @bitCast(@as(isize, -2)))));
-    try std.testing.expectEqual(@as(i32, 9), errnoOf(@as(usize, @bitCast(@as(isize, -9)))));
-    try std.testing.expectEqual(@as(i32, 0), errnoOf(@as(usize, 0)));
-    try std.testing.expectEqual(@as(i32, 2), errnoOf(@as(isize, -2)));
-    try std.testing.expectEqual(@as(i32, 0), errnoOf(@as(isize, 4096)));
-}
-
-test "strerror: known codes, errno tag names, unknown codes" {
-    try std.testing.expectEqualStrings("Permission denied", strerror(13));
-    try std.testing.expectEqualStrings("No such file or directory", strerror(2));
-    try std.testing.expectEqualStrings("Inappropriate ioctl for device", strerror(25));
-    // Not in the table: fall back to the std.os.linux.E tag name.
-    try std.testing.expect(!std.mem.eql(u8, strerror(28), "Unknown error"));
-    try std.testing.expectEqualStrings("Unknown error", strerror(9999));
-    try std.testing.expectEqualStrings("Unknown error", strerror(0xFFFF_FFFF));
 }
 
 test "setError records the message and keeps a NUL terminator" {
@@ -838,6 +791,17 @@ test "TIOCINQ and TIOCOUTQ ioctl constants" {
     try std.testing.expectEqual(@as(u32, 0x541B), TIOCINQ);
     // 0x541C is TIOCLINUX, not TIOCOUTQ.
     try std.testing.expectEqual(@as(u32, 0x5411), TIOCOUTQ);
+}
+
+test "Termios matches the 36-byte kernel termios layout" {
+    // asm-generic/termbits.h: 4 * u32 + u8 + cc[19] = 36 bytes.
+    try std.testing.expectEqual(@as(usize, 36), @sizeOf(Termios));
+    try std.testing.expectEqual(@as(usize, 0), @offsetOf(Termios, "iflag"));
+    try std.testing.expectEqual(@as(usize, 4), @offsetOf(Termios, "oflag"));
+    try std.testing.expectEqual(@as(usize, 8), @offsetOf(Termios, "cflag"));
+    try std.testing.expectEqual(@as(usize, 12), @offsetOf(Termios, "lflag"));
+    try std.testing.expectEqual(@as(usize, 16), @offsetOf(Termios, "line"));
+    try std.testing.expectEqual(@as(usize, 17), @offsetOf(Termios, "cc"));
 }
 
 test "TCGETS and TCSETS ioctl constants" {

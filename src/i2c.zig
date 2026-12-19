@@ -5,6 +5,9 @@
 
 const std = @import("std");
 const linux = std.os.linux;
+const sys = @import("error.zig");
+
+const strerror = sys.strerror;
 
 // ============================================================================
 // Linux I2C ioctl command codes (from linux/i2c-dev.h)
@@ -30,6 +33,10 @@ pub const I2C_M_STOP: u16 = 0x8000;
 // I2C function capability (from linux/i2c.h)
 // ============================================================================
 const I2C_FUNC_I2C: u64 = 0x00000001;
+
+/// I2C_RDWR accepts at most 42 messages per call (I2C_RDWR_IOCTL_MAX_MSGS in
+/// linux/i2c-dev.h); the kernel rejects anything larger with EINVAL.
+const I2C_RDWR_IOCTL_MAX_MSGS: usize = 42;
 
 // ============================================================================
 // Error set — maps 1:1 to the C i2c_error_code enum
@@ -143,7 +150,11 @@ pub const I2c = struct {
             return error.Transfer;
         }
         if (msgs.len == 0) return;
-        if (msgs.len > std.math.maxInt(u32)) return error.Transfer;
+        if (msgs.len > I2C_RDWR_IOCTL_MAX_MSGS) {
+            self.c_errno = 0;
+            self.setErrMsgNo("I2C transfer: too many messages ({d} > {d})", .{ msgs.len, I2C_RDWR_IOCTL_MAX_MSGS });
+            return error.Transfer;
+        }
 
         var rdwr_data = I2cRdwrData{
             .msgs = msgs.ptr,
@@ -238,44 +249,6 @@ pub const I2c = struct {
 };
 
 // ============================================================================
-// Minimal strerror — covers common Linux errno values relevant to I2C
-// ============================================================================
-fn strerror(err: u32) []const u8 {
-    return switch (err) {
-        0 => "Success",
-        1 => "Operation not permitted",
-        2 => "No such file or directory",
-        3 => "No such process",
-        4 => "Interrupted system call",
-        5 => "I/O error",
-        6 => "No such device or address",
-        7 => "Argument list too long",
-        8 => "Exec format error",
-        9 => "Bad file descriptor",
-        10 => "No child processes",
-        11 => "Resource temporarily unavailable",
-        12 => "Out of memory",
-        13 => "Permission denied",
-        14 => "Bad address",
-        16 => "Device or resource busy",
-        19 => "No such device",
-        22 => "Invalid argument",
-        25 => "Inappropriate ioctl for device",
-        27 => "File too large",
-        28 => "No space left on device",
-        30 => "Read-only file system",
-        32 => "Broken pipe",
-        38 => "Function not implemented",
-        // Anything else: the tag name of std.os.linux.E (NOENT, NXIO, ...).
-        else => blk: {
-            if (err > std.math.maxInt(u16)) break :blk "Unknown error";
-            const Tag = @typeInfo(linux.E).@"enum".tag_type;
-            break :blk std.enums.tagName(linux.E, @enumFromInt(@as(Tag, @intCast(err)))) orelse "Unknown error";
-        },
-    };
-}
-
-// ============================================================================
 // Tests
 // ============================================================================
 test "I2cMsg layout matches kernel struct" {
@@ -292,12 +265,6 @@ test "I2cRdwrData layout matches kernel struct" {
     // kernel struct i2c_rdwr_ioctl_data: struct i2c_msg *msgs, u32 nmsgs
     // On 64-bit: 8+4+pad(4) = 16 bytes
     try std.testing.expectEqual(@as(usize, 16), @sizeOf(I2cRdwrData));
-}
-
-test "strerror covers common errno values" {
-    try std.testing.expectEqualStrings("Permission denied", strerror(13));
-    try std.testing.expectEqualStrings("Invalid argument", strerror(22));
-    try std.testing.expectEqualStrings("Unknown error", strerror(9999));
 }
 
 test "tostring formats correctly" {
@@ -342,18 +309,6 @@ test "I2cError covers expected cases" {
     const e1: I2cError = I2cError.Open;
     const e2: I2cError = I2cError.Transfer;
     try std.testing.expect(e1 != e2);
-}
-
-test "strerror covers errno 5 (EIO)" {
-    try std.testing.expectEqualStrings("I/O error", strerror(5));
-}
-
-test "strerror covers errno 13 (EACCES)" {
-    try std.testing.expectEqualStrings("Permission denied", strerror(13));
-}
-
-test "strerror covers errno 22 (EINVAL)" {
-    try std.testing.expectEqualStrings("Invalid argument", strerror(22));
 }
 
 test "I2C_FUNC_I2C constant" {

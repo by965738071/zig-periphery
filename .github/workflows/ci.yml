@@ -1,0 +1,43 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # The code targets the 0.18.0 development API (std.Io era), so the
+      # workflow pins the exact dev build that is known to compile it.  The
+      # tarball comes straight from ziglang.org (same URL and checksum as the
+      # x86_64-linux entry of https://ziglang.org/download/index.json).
+      # Update ZIG_VERSION and ZIG_SHA256 together when bumping Zig.
+      - name: Install Zig 0.18.0-dev
+        env:
+          ZIG_VERSION: 0.18.0-dev.1831+81d360e8c
+          ZIG_SHA256: 85804291da6f27f8bdf3013e3c411fb919415092c78a5a0910f756cb02c7a90e
+        run: |
+          set -euo pipefail
+          tarball="zig-x86_64-linux-${ZIG_VERSION}.tar.xz"
+          curl -fsSL -o "$RUNNER_TEMP/$tarball" "https://ziglang.org/builds/$tarball"
+          echo "${ZIG_SHA256}  $RUNNER_TEMP/$tarball" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/zig"
+          tar -xJf "$RUNNER_TEMP/$tarball" -C "$RUNNER_TEMP/zig" --strip-components=1
+          echo "$RUNNER_TEMP/zig" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/zig/zig" version
+
+      - name: Format check
+        run: zig fmt --check src build.zig
+
+      - name: Build
+        run: zig build
+
+      - name: Type-check all modules
+        run: zig build check
+
+      - name: Test
+        run: zig build test --summary all

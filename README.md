@@ -9,8 +9,8 @@ A ground-up Zig rewrite of [c-periphery](https://github.com/vsergeev/c-periphery
 - **Pure Zig** — compiled entirely with Zig, no C headers, no system libraries required
 - **Cross-compilation ready** — build for any `aarch64-linux-gnu`, `x86_64-linux-gnu`, etc.
 - **Idiomatic Zig API** — error unions instead of return codes, comptime-checked constants
-- **Zig 0.17+** — uses `std.os.linux` raw syscalls, no `@cImport`
-- **Zero heap allocation** (optional) — all handles are stack-allocatable structs
+- **Zig 0.18** — uses `std.os.linux` raw syscalls, no `@cImport`
+- **Minimal allocation** — `Gpio`, `Spi`, `Serial`, `Pwm` and `Mmio` handles are plain stack structs; only `I2c` and `Led` are heap-allocated (they need an allocator to outlive `deinit`)
 
 ## Modules
 
@@ -24,10 +24,11 @@ A ground-up Zig rewrite of [c-periphery](https://github.com/vsergeev/c-periphery
 | `led` | LED control | sysfs (`/sys/class/leds/`) |
 | `mmio` | Memory-mapped I/O | mmap (`/dev/mem`) |
 | `version` | Library version info | comptime constants |
+| `error` (internal) | Shared errno decoding, `strerror` table, `ioctl` wrapper | not installed, used by the modules above |
 
 ## Requirements
 
-- **Zig** ≥ 0.17.0-dev (tested with `0.17.0-dev.1426+58a94eaae`)
+- **Zig** ≥ 0.18.0-dev (tested with `0.18.0-dev.1831+81d360e8c`)
 - **Linux** (targets `linux-gnu`)
 
 ## Installation
@@ -82,7 +83,7 @@ pub fn main() !void {
 const i2c = @import("i2c");
 
 pub fn main() !void {
-    var handle = try i2c.I2c.init(std.heap.page_allocator);
+    const handle = try i2c.I2c.init(std.heap.page_allocator);
     defer handle.deinit() catch {};
 
     try handle.open("/dev/i2c-1");
@@ -166,8 +167,8 @@ pub fn main() !void {
 const led = @import("led");
 
 pub fn main() !void {
-    var l = try led.Led.init(std.heap.page_allocator);
-    defer l.deinit(std.heap.page_allocator);
+    const l = try led.Led.init(std.heap.page_allocator);
+    defer l.deinit();
 
     try l.open("mmc0");
     try l.write(true);   // Turn on
@@ -198,7 +199,7 @@ pub fn main() !void {
 All modules return Zig error unions. Each handle carries an `errmsg_buf` and `c_errno` for detailed error info:
 
 ```zig
-const g = gpio.Gpio.init();
+var g = gpio.Gpio.init();
 g.open("/dev/gpiochip0", 999, .in) catch |err| {
     std.debug.print("Error: {s}\n", .{g.errmsg()});
     std.debug.print("errno: {d}\n", .{g.c_errno});
@@ -215,6 +216,9 @@ zig build -Dtarget=aarch64-linux-gnu --release=small
 # Build for native
 zig build --release=fast
 
+# Compile every module without installing anything
+zig build check
+
 # Run all tests
 zig build test
 ```
@@ -225,6 +229,9 @@ zig build test
 zig-periphery/
 ├── build.zig          # Build configuration
 ├── build.zig.zon      # Package manifest
+├── .github/
+│   └── workflows/
+│       └── ci.yml     # Linux CI: fmt, build, check, test
 ├── src/
 │   ├── gpio.zig       # GPIO (chardev v2)
 │   ├── i2c.zig        # I2C (ioctl)
@@ -233,8 +240,8 @@ zig-periphery/
 │   ├── pwm.zig        # PWM (sysfs)
 │   ├── led.zig        # LED (sysfs)
 │   ├── mmio.zig       # Memory-mapped I/O (mmap)
-│   └── version.zig    # Version info
-├── c-periphery/       # Reference C source (not used at build time)
+│   ├── version.zig    # Version info
+│   └── error.zig      # Shared errno/strerror/ioctl helpers (internal)
 └── LICENSE
 ```
 
@@ -245,20 +252,22 @@ zig-periphery/
 | Language | C | Pure Zig |
 | Dependencies | libc, kernel headers | None |
 | Error handling | Integer return codes + errno | Zig error unions |
-| Memory | malloc/free | Zig allocator (optional) |
+| Memory | malloc/free | Zig allocator (only `I2c`/`Led` heap-allocate) |
 | Build system | CMake/Make | Zig build system |
 | Cross-compile | Manual toolchain setup | `zig build -Dtarget=...` |
 | GPIO backend | chardev v2 + sysfs fallback | chardev v2 |
 
 ## Testing
 
-Tests cover pure logic (struct layouts, ioctl constants, conversions) and can run without hardware:
+Tests cover pure logic (struct layouts, ioctl constants, flag encodings, error paths) and run without hardware:
 
 ```bash
 zig build test
 ```
 
-Hardware-dependent tests (loopback, interactive) are not included — see `c-periphery/tests/` for C reference tests.
+Hardware-dependent tests (loopback, interactive) are not included. Note that tests only exercise syscalls when compiled for Linux; on other hosts (e.g. macOS) the Linux-specific paths are skipped because the syscalls are unavailable.
+
+CI (`.github/workflows/ci.yml`) runs `zig fmt --check`, `zig build`, `zig build check` and `zig build test --summary all` on `ubuntu-latest` with the pinned 0.18.0-dev build `0.18.0-dev.1831+81d360e8c`.
 
 ## License
 

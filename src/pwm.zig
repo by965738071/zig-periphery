@@ -5,6 +5,10 @@
 
 const std = @import("std");
 const linux = std.os.linux;
+const sys = @import("error.zig");
+
+const errnoOf = sys.errnoOf;
+const strerror = sys.strerror;
 
 // ============================================================================
 // Error set
@@ -30,6 +34,10 @@ pub const Pwm = struct {
     // `chip == 0 and channel == 0` test would make close() a no-op for the
     // most common configuration.
     is_open: bool = false,
+    // True only when this handle exported the channel itself. Closing a
+    // channel somebody else exported must not unexport it out from under
+    // its owner.
+    exported_by_us: bool = false,
     // Sentinel-terminated so errmsg() can hand out a real [:0]const u8.
     errmsg_buf: [96:0]u8 = @splat(0),
     c_errno: i32 = 0,
@@ -73,6 +81,7 @@ pub const Pwm = struct {
                 self.c_errno = export_errno;
                 return self.setError("Exporting PWM channel", error.open);
             }
+            self.exported_by_us = true;
 
             // Wait for PWM channel to appear
             var retry: u32 = 0;
@@ -98,6 +107,14 @@ pub const Pwm = struct {
                 if (openWritable(period_path)) break;
                 sleepNs(export_delay_us * std.time.ns_per_us);
             }
+            if (retry == export_retries) {
+                // The channel exists but its attributes never became usable;
+                // undo the export we just performed instead of leaving it
+                // claimed, and report the failure.
+                self.close() catch {};
+                self.setMsg("PWM channel period file did not become writable");
+                return PwmError.open;
+            }
         }
 
         self.is_open = true;
@@ -109,9 +126,16 @@ pub const Pwm = struct {
         };
     }
 
-    /// Close (unexport) the PWM channel.
+    /// Close the PWM channel. Unexports it only if this handle exported it.
     pub fn close(self: *Pwm) PwmError!void {
         if (!self.is_open) return;
+
+        if (!self.exported_by_us) {
+            // Pre-existing channel (or an open() that never got as far as
+            // exporting): drop the handle without touching sysfs.
+            self.resetState();
+            return;
+        }
 
         var unexport_path_buf: [64]u8 = undefined;
         const unexport_path = std.fmt.bufPrint(
@@ -129,7 +153,12 @@ pub const Pwm = struct {
             return self.setError("Unexporting PWM channel", error.close);
         }
 
+        self.resetState();
+    }
+
+    fn resetState(self: *Pwm) void {
         self.is_open = false;
+        self.exported_by_us = false;
         self.chip = 0;
         self.channel = 0;
         self.period_ns = 0;
@@ -169,7 +198,8 @@ pub const Pwm = struct {
         try self.checkOpen();
         var buf: [32]u8 = undefined;
         const val = try self.readAttr("period", &buf);
-        const ns = std.fmt.parseInt(u64, trimNumeric(val), 10) catch return PwmError.query;
+        const ns = std.fmt.parseInt(u64, trimNumeric(val), 10) catch
+            return self.setError("Reading PWM period: unparsable value", error.query);
         self.period_ns = ns;
         return ns;
     }
@@ -185,7 +215,8 @@ pub const Pwm = struct {
         try self.checkOpen();
         var buf: [32]u8 = undefined;
         const val = try self.readAttr("duty_cycle", &buf);
-        return std.fmt.parseInt(u64, trimNumeric(val), 10) catch return PwmError.query;
+        return std.fmt.parseInt(u64, trimNumeric(val), 10) catch
+            return self.setError("Reading PWM duty_cycle: unparsable value", error.query);
     }
 
     pub fn setPeriod(self: *Pwm, period_s: f64) PwmError!void {
@@ -239,7 +270,7 @@ pub const Pwm = struct {
         const val = try self.readAttr("polarity", &buf);
         if (std.mem.startsWith(u8, val, "normal")) return Polarity.normal;
         if (std.mem.startsWith(u8, val, "inversed")) return Polarity.inversed;
-        return PwmError.query;
+        return self.setError("Reading PWM polarity: unknown value", error.query);
     }
 
     pub fn errmsg(self: *const Pwm) [:0]const u8 {
@@ -333,7 +364,7 @@ const OpenResult = struct {
 /// Open a sysfs path, returning the fd (or -1 with `err` set to errno).
 fn openSysfs(path: []const u8, flags: linux.O) OpenResult {
     var path_buf: [260]u8 = undefined;
-    if (path.len >= path_buf.len) return .{ .fd = -1, .err = @intFromEnum(linux.E.INVAL) };
+    if (path.len >= path_buf.len) return .{ .fd = -1, .err = @backingInt(linux.E.INVAL) };
     @memcpy(path_buf[0..path.len], path);
     path_buf[path.len] = 0;
     // `path_buf[0..path.len :0]` carries the NUL we just wrote.
@@ -366,7 +397,7 @@ fn writeSysfs(path: []const u8, content: []const u8) i32 {
 
     const n = linux.write(opened.fd, content.ptr, content.len);
     if (linux.errno(n) != .SUCCESS) return errnoOf(n);
-    if (n != content.len) return @intFromEnum(linux.E.IO);
+    if (n != content.len) return @backingInt(linux.E.IO);
     return 0;
 }
 
@@ -382,35 +413,6 @@ fn checkedU64FromFloat(value: f64) PwmError!u64 {
 /// Strip the trailing newline/space/NUL that sysfs appends to numeric values.
 fn trimNumeric(val: []const u8) []const u8 {
     return std.mem.trimEnd(u8, val, &.{ '\n', '\r', ' ', 0 });
-}
-
-/// Decode the errno packed into a raw syscall return value.
-fn errnoOf(rc: anytype) i32 {
-    return @intFromEnum(linux.errno(rc));
-}
-
-fn strerror(err: u32) []const u8 {
-    return switch (err) {
-        1 => "Operation not permitted",
-        2 => "No such file or directory",
-        4 => "Interrupted system call",
-        5 => "I/O error",
-        6 => "No such device or address",
-        9 => "Bad file descriptor",
-        11 => "Resource temporarily unavailable",
-        13 => "Permission denied",
-        14 => "Bad address",
-        16 => "Device or resource busy",
-        19 => "No such device",
-        22 => "Invalid argument",
-        28 => "No space left on device",
-        // Anything else: the tag name of std.os.linux.E (NOENT, NXIO, ...).
-        else => blk: {
-            if (err > std.math.maxInt(u16)) break :blk "Unknown error";
-            const Tag = @typeInfo(linux.E).@"enum".tag_type;
-            break :blk std.enums.tagName(linux.E, @enumFromInt(@as(Tag, @intCast(err)))) orelse "Unknown error";
-        },
-    };
 }
 
 /// Sleep for `ns` nanoseconds, restarting on EINTR.
@@ -468,12 +470,6 @@ test "pwm channel sysfs path format" {
     try std.testing.expectEqualStrings("/sys/class/pwm/pwmchip1/pwm2/period", path);
 }
 
-test "strerror maps sysfs-relevant errno values" {
-    try std.testing.expectEqualStrings("No such file or directory", strerror(2));
-    try std.testing.expectEqualStrings("Permission denied", strerror(13));
-    try std.testing.expectEqualStrings("Unknown error", strerror(99999));
-}
-
 test "trimNumeric strips sysfs trailing bytes" {
     try std.testing.expectEqualStrings("1000000", trimNumeric("1000000\n"));
     try std.testing.expectEqualStrings("1000000", trimNumeric("1000000\r\n"));
@@ -495,9 +491,24 @@ test "chip 0 channel 0 is a real channel, not a closed handle" {
     p.chip = 0;
     p.channel = 0;
     p.is_open = true;
-    // close() must attempt the unexport (which fails on a host without
-    // sysfs) rather than silently returning.
+    // This handle exported the channel, so close() must attempt the unexport
+    // (which fails on a host without sysfs) rather than silently returning.
+    p.exported_by_us = true;
     try std.testing.expectError(PwmError.close, p.close());
+}
+
+test "close does not unexport a channel it did not export" {
+    var p = Pwm.init();
+    p.chip = 0;
+    p.channel = 0;
+    p.is_open = true;
+    p.period_ns = 1_000_000;
+    // Not ours: no sysfs write, no error even without /sys/class/pwm.
+    try p.close();
+    try std.testing.expectEqual(false, p.is_open);
+    try std.testing.expectEqual(false, p.exported_by_us);
+    try std.testing.expectEqual(@as(u64, 0), p.period_ns);
+    try std.testing.expectEqual(@as(i32, 0), p.c_errno);
 }
 
 test "argument validation" {

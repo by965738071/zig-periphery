@@ -5,19 +5,29 @@
 
 const std = @import("std");
 const linux = std.os.linux;
+const sys = @import("error.zig");
+
+const ioctlSimple = sys.ioctlSimple;
+const errnoOf = sys.errnoOf;
+const strerror = sys.strerror;
 
 // ============================================================================
 // SPI ioctl command codes (from linux/spi/spidev.h)
 // ============================================================================
 const SPI_IOC_MAGIC: u8 = 'k';
 
-// SPI mode bits
+// SPI mode bits — bit positions from the kernel's
+// linux/spi/spi.h: SPI_CPHA is bit 0, SPI_CPOL bit 1, SPI_CS_HIGH bit 2,
+// SPI_LSB_FIRST bit 3, SPI_3WIRE bit 4, SPI_LOOP bit 5, SPI_NO_CS bit 6,
+// SPI_READY bit 7.
 pub const SPI_CPHA: u8 = 0x01;
 pub const SPI_CPOL: u8 = 0x02;
+pub const SPI_CS_HIGH: u8 = 0x04;
 pub const SPI_LSB_FIRST: u8 = 0x08;
 pub const SPI_3WIRE: u8 = 0x10;
-pub const SPI_NO_CS: u8 = 0x20;
-pub const SPI_READY: u8 = 0x40;
+pub const SPI_LOOP: u8 = 0x20;
+pub const SPI_NO_CS: u8 = 0x40;
+pub const SPI_READY: u8 = 0x80;
 
 // ioctl commands — _IOW/_IOR encoding:
 // direction(2 bits) | size(14 bits) | type(8 bits) | nr(8 bits)
@@ -239,7 +249,7 @@ pub const Spi = struct {
         try self.checkOpen();
         var data8: u8 = 0;
         const rc = ioctlSimple(self.fd, SPI_IOC_RD_MODE, @intFromPtr(&data8));
-            if (rc < 0) {
+        if (rc < 0) {
             self.c_errno = errnoOf(rc);
             return self.setError("Getting SPI mode", error.query);
         }
@@ -250,7 +260,7 @@ pub const Spi = struct {
         try self.checkOpen();
         var data32: u32 = 0;
         const rc = ioctlSimple(self.fd, SPI_IOC_RD_MAX_SPEED_HZ, @intFromPtr(&data32));
-            if (rc < 0) {
+        if (rc < 0) {
             self.c_errno = errnoOf(rc);
             return self.setError("Getting SPI max speed", error.query);
         }
@@ -261,7 +271,7 @@ pub const Spi = struct {
         try self.checkOpen();
         var data8: u8 = 0;
         const rc = ioctlSimple(self.fd, SPI_IOC_RD_LSB_FIRST, @intFromPtr(&data8));
-            if (rc < 0) {
+        if (rc < 0) {
             self.c_errno = errnoOf(rc);
             return self.setError("Getting SPI bit order", error.query);
         }
@@ -272,7 +282,7 @@ pub const Spi = struct {
         try self.checkOpen();
         var data8: u8 = 0;
         const rc = ioctlSimple(self.fd, SPI_IOC_RD_BITS_PER_WORD, @intFromPtr(&data8));
-            if (rc < 0) {
+        if (rc < 0) {
             self.c_errno = errnoOf(rc);
             return self.setError("Getting SPI bits per word", error.query);
         }
@@ -286,7 +296,7 @@ pub const Spi = struct {
         if (mode & ~@as(u8, SPI_CPHA | SPI_CPOL) != 0) return SpiError.arg;
         var data8: u8 = 0;
         const rc = ioctlSimple(self.fd, SPI_IOC_RD_MODE, @intFromPtr(&data8));
-            if (rc < 0) {
+        if (rc < 0) {
             self.c_errno = errnoOf(rc);
             return self.setError("Getting SPI mode", error.query);
         }
@@ -360,53 +370,19 @@ pub const Spi = struct {
 };
 
 // ============================================================================
-// Helpers
-// ============================================================================
-
-fn ioctlSimple(fd: i32, request: u32, arg: usize) isize {
-    return @bitCast(linux.ioctl(fd, request, arg));
-}
-
-/// Decode the errno packed into a raw syscall return value.
-fn errnoOf(rc: anytype) i32 {
-    return @intFromEnum(linux.errno(rc));
-}
-
-fn strerror(err: u32) []const u8 {
-    return switch (err) {
-        1 => "Operation not permitted",
-        2 => "No such file or directory",
-        4 => "Interrupted system call",
-        5 => "I/O error",
-        6 => "No such device or address",
-        9 => "Bad file descriptor",
-        11 => "Resource temporarily unavailable",
-        13 => "Permission denied",
-        14 => "Bad address",
-        16 => "Device or resource busy",
-        19 => "No such device",
-        22 => "Invalid argument",
-        25 => "Inappropriate ioctl for device",
-        32 => "Broken pipe",
-        // Anything else: the tag name of std.os.linux.E (NOENT, NXIO, ...).
-        else => blk: {
-            if (err > std.math.maxInt(u16)) break :blk "Unknown error";
-            const Tag = @typeInfo(linux.E).@"enum".tag_type;
-            break :blk std.enums.tagName(linux.E, @enumFromInt(@as(Tag, @intCast(err)))) orelse "Unknown error";
-        },
-    };
-}
-
-// ============================================================================
 // Tests
 // ============================================================================
 
 test "SPI ioctl constants" {
-    // SPI mode bits
+    // SPI mode bits (values from linux/spi/spi.h)
     try std.testing.expectEqual(@as(u8, 0x01), SPI_CPHA);
     try std.testing.expectEqual(@as(u8, 0x02), SPI_CPOL);
+    try std.testing.expectEqual(@as(u8, 0x04), SPI_CS_HIGH);
     try std.testing.expectEqual(@as(u8, 0x08), SPI_LSB_FIRST);
-    try std.testing.expectEqual(@as(u8, 0x20), SPI_NO_CS);
+    try std.testing.expectEqual(@as(u8, 0x10), SPI_3WIRE);
+    try std.testing.expectEqual(@as(u8, 0x20), SPI_LOOP);
+    try std.testing.expectEqual(@as(u8, 0x40), SPI_NO_CS);
+    try std.testing.expectEqual(@as(u8, 0x80), SPI_READY);
 
     // SPI mode 0-3
     try std.testing.expectEqual(@as(u8, 0x00), 0); // mode 0: CPOL=0, CPHA=0

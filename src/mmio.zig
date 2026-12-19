@@ -1,5 +1,9 @@
 const std = @import("std");
 const linux = std.os.linux;
+const sys = @import("error.zig");
+
+const errnoOf = sys.errnoOf;
+const strerror = sys.strerror;
 
 pub const MmioError = error{ open, close, arg };
 
@@ -22,17 +26,23 @@ pub const Mmio = struct {
     }
 
     pub fn openAdvanced(self: *Mmio, base: usize, size: usize, path: [:0]const u8) MmioError!void {
-        return self.openAdvancedAligned(base, size, path, std.heap.page_size_min);
+        // Query the page size at runtime: aarch64 kernels are commonly built
+        // with 16K or 64K pages, and mmap() rejects an unaligned length/offset
+        // computed from a hardcoded 4K.
+        return self.openAdvancedAligned(base, size, path, std.heap.pageSize());
     }
 
     /// Like `openAdvanced`, but lets the caller supply the system page size.
-    /// The default (`std.heap.page_size_min`) is 4096 on Linux; pass the real
-    /// page size on platforms/aarch64 kernels configured with 16K or 64K pages.
+    /// The default comes from `std.heap.pageSize()` at runtime; pass the real
+    /// page size explicitly when the kernel's page size differs from the
+    /// one the process reports.
     pub fn openAdvancedAligned(self: *Mmio, base: usize, size: usize, path: [:0]const u8, page_size: usize) MmioError!void {
         if (size == 0 or page_size == 0 or !std.math.isPowerOfTwo(page_size)) return MmioError.arg;
 
-        // Re-opening must not leak the previous mapping.
-        self.close() catch {};
+        // Re-opening must not leak the previous mapping. If unmapping fails,
+        // keep the old mapping alive (and report it) rather than dropping the
+        // only pointer to it.
+        try self.close();
         self.* = .{
             .base = base,
             .size = size,
@@ -160,34 +170,6 @@ pub const Mmio = struct {
         return err;
     }
 };
-
-/// Decode the errno packed into a raw syscall return value.
-fn errnoOf(rc: anytype) i32 {
-    return @intFromEnum(linux.errno(rc));
-}
-
-fn strerror(err: u32) []const u8 {
-    return switch (err) {
-        1 => "Operation not permitted",
-        2 => "No such file or directory",
-        5 => "I/O error",
-        6 => "No such device or address",
-        9 => "Bad file descriptor",
-        11 => "Resource temporarily unavailable",
-        13 => "Permission denied",
-        14 => "Bad address",
-        16 => "Device or resource busy",
-        19 => "No such device",
-        22 => "Invalid argument",
-        28 => "No space left on device",
-        // Anything else: the tag name of std.os.linux.E (NOENT, NXIO, ...).
-        else => blk: {
-            if (err > std.math.maxInt(u16)) break :blk "Unknown error";
-            const Tag = @typeInfo(linux.E).@"enum".tag_type;
-            break :blk std.enums.tagName(linux.E, @enumFromInt(@as(Tag, @intCast(err)))) orelse "Unknown error";
-        },
-    };
-}
 
 // ============================================================================
 // Tests

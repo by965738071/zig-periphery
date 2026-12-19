@@ -1,5 +1,9 @@
 const std = @import("std");
 const linux = std.os.linux;
+const sys = @import("error.zig");
+
+const errnoOf = sys.errnoOf;
+const strerror = sys.strerror;
 
 pub const LedError = error{ open, io, query, arg, out_of_memory };
 
@@ -7,18 +11,21 @@ pub const Led = struct {
     name: [64]u8 = @splat(0),
     name_len: usize = 0,
     max_brightness: u32 = 0,
+    // Remembered so deinit() can free the handle without the caller having
+    // to pass the same allocator back in.
+    allocator: std.mem.Allocator = undefined,
     // Sentinel-terminated so errmsg() can hand out a real [:0]const u8.
     errmsg_buf: [96:0]u8 = @splat(0),
     c_errno: i32 = 0,
 
     pub fn init(allocator: std.mem.Allocator) !*Led {
         const self = try allocator.create(Led);
-        self.* = .{};
+        self.* = .{ .allocator = allocator };
         return self;
     }
 
-    pub fn deinit(self: *Led, allocator: std.mem.Allocator) void {
-        allocator.destroy(self);
+    pub fn deinit(self: *Led) void {
+        self.allocator.destroy(self);
     }
 
     pub fn open(self: *Led, name: [:0]const u8) LedError!void {
@@ -126,6 +133,7 @@ pub const Led = struct {
         const n = linux.read(opened.fd, buf.ptr, buf.len);
         if (linux.errno(n) != .SUCCESS)
             return self.setError(errnoOf(n), "Reading LED attribute: read", error.io);
+        self.c_errno = 0;
         return n;
     }
 
@@ -139,7 +147,8 @@ pub const Led = struct {
         if (linux.errno(n) != .SUCCESS)
             return self.setError(errnoOf(n), "Writing LED attribute: write", error.io);
         if (n != content.len)
-            return self.setError(@intFromEnum(linux.E.IO), "Writing LED attribute: short write", error.io);
+            return self.setError(@backingInt(linux.E.IO), "Writing LED attribute: short write", error.io);
+        self.c_errno = 0;
     }
 
     fn setError(self: *Led, err: i32, comptime msg: []const u8, code: LedError) LedError {
@@ -169,40 +178,13 @@ fn openSysfs(path: [:0]const u8, flags: linux.O) OpenResult {
     return .{ .fd = @intCast(rc), .err = 0 };
 }
 
-fn errnoOf(rc: anytype) i32 {
-    return @intFromEnum(linux.errno(rc));
-}
-
-fn strerror(err: u32) []const u8 {
-    return switch (err) {
-        1 => "Operation not permitted",
-        2 => "No such file or directory",
-        4 => "Interrupted system call",
-        5 => "I/O error",
-        6 => "No such device or address",
-        9 => "Bad file descriptor",
-        11 => "Resource temporarily unavailable",
-        13 => "Permission denied",
-        14 => "Bad address",
-        16 => "Device or resource busy",
-        19 => "No such device",
-        22 => "Invalid argument",
-        // Anything else: the tag name of std.os.linux.E (NOENT, NXIO, ...).
-        else => blk: {
-            if (err > std.math.maxInt(u16)) break :blk "Unknown error";
-            const Tag = @typeInfo(linux.E).@"enum".tag_type;
-            break :blk std.enums.tagName(linux.E, @enumFromInt(@as(Tag, @intCast(err)))) orelse "Unknown error";
-        },
-    };
-}
-
 // ============================================================================
 // Tests
 // ============================================================================
 
 test "Led.init() creates default state" {
     var led = try Led.init(std.heap.page_allocator);
-    defer led.deinit(std.heap.page_allocator);
+    defer led.deinit();
     try std.testing.expectEqual(@as(usize, 0), led.name_len);
     try std.testing.expectEqual(@as(u32, 0), led.max_brightness);
     try std.testing.expectEqual(@as(i32, 0), led.c_errno);
@@ -229,7 +211,7 @@ test "LED max_brightness path format" {
 
 test "setError records errno and message" {
     var led = try Led.init(std.heap.page_allocator);
-    defer led.deinit(std.heap.page_allocator);
+    defer led.deinit();
     const result: LedError!void = led.setError(13, "Opening LED", LedError.open);
     try std.testing.expectError(LedError.open, result);
     try std.testing.expectEqual(@as(i32, 13), led.c_errno);
@@ -238,7 +220,7 @@ test "setError records errno and message" {
 
 test "errmsg buffer is zero-initialized" {
     var led = try Led.init(std.heap.page_allocator);
-    defer led.deinit(std.heap.page_allocator);
+    defer led.deinit();
     for (led.errmsg_buf) |ch| {
         try std.testing.expectEqual(@as(u8, 0), ch);
     }
@@ -246,15 +228,17 @@ test "errmsg buffer is zero-initialized" {
 
 test "operations on a closed handle fail cleanly" {
     var led = try Led.init(std.heap.page_allocator);
-    defer led.deinit(std.heap.page_allocator);
+    defer led.deinit();
     var buf: [256]u8 = undefined;
     try std.testing.expectError(LedError.arg, led.attrPath(&buf, "brightness"));
     try std.testing.expectError(LedError.arg, led.getBrightness());
     try std.testing.expectError(LedError.arg, led.setBrightness(1));
 }
 
-test "errno decoding" {
-    try std.testing.expectEqualStrings("Permission denied", strerror(13));
-    try std.testing.expectEqualStrings("Invalid argument", strerror(22));
-    try std.testing.expectEqualStrings("Unknown error", strerror(99999));
+test "deinit frees the handle with the allocator captured by init" {
+    // std.testing.allocator reports leaks, so a deinit() that forgot the
+    // stored allocator would fail this test at exit.
+    const led = try Led.init(std.testing.allocator);
+    try std.testing.expectEqualStrings("", led.errmsg());
+    led.deinit();
 }
